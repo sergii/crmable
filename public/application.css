@@ -1,0 +1,9 @@
+:root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+body { margin: 0; }
+main { max-width: 48rem; margin: 5rem auto; padding: 0 1.5rem; }
+header { display: flex; justify-content: space-between; align-items: center; }
+h1 { font-weight: 600; letter-spacing: -.035em; }
+form { display: grid; gap: .6rem; max-width: 24rem; }
+input, button { font: inherit; padding: .55rem .8rem; border: 1px solid #888; border-radius: .4rem; }
+input[type=submit], button { cursor: pointer; }
+.muted { opacity: .7; }

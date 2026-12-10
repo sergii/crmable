@@ -1,0 +1,5 @@
+#!/usr/bin/env ruby
+Dir.chdir(File.expand_path("..", __dir__)) do
+  system("bundle check") || system("bundle install", exception: true)
+  system("bin/rails db:prepare", exception: true)
+end

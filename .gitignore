@@ -1,0 +1,10 @@
+/.bundle
+/vendor/bundle
+/vendor/cache
+/log/*
+/tmp/*
+/storage/*
+/config/master.key
+/config/credentials/*.key
+/config/credentials.yml.enc
+/.env*
