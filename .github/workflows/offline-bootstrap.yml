@@ -1,0 +1,49 @@
+name: Offline bootstrap
+on:
+  push:
+    paths: ['.github/workflows/offline-bootstrap.yml']
+  pull_request:
+    paths: ['.github/workflows/offline-bootstrap.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0.10'
+          bundler: '4.0.20'
+      - name: Resolve and export application dependency cache
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/crmable-deps"
+          cd "$RUNNER_TEMP/crmable-deps"
+          cat > Gemfile <<'EOF'
+          source "https://rubygems.org"
+          ruby "~> 4.0.0"
+          gem "rails", "8.1.4.1"
+          gem "pg", "1.7.1"
+          gem "json", "3.2.0"
+          gem "puma", "~> 7.0"
+          gem "bcrypt", "~> 3.1"
+          group :test do
+            gem "minitest", "6.1.0"
+          end
+          EOF
+          bundle lock --add-platform arm64-darwin x86_64-linux-gnu aarch64-linux-gnu ruby
+          bundle lock --add-checksums
+          bundle cache --all-platforms --no-install
+          BUNDLE_PATH="$RUNNER_TEMP/bundle" BUNDLE_FROZEN=true bundle install --local
+          BUNDLE_PATH="$RUNNER_TEMP/bundle" BUNDLE_FROZEN=true bundle exec ruby -e 'require "rails"; require "pg"; require "puma"; require "bcrypt"; puts Rails.version'
+          ruby -v > ruby-version.txt
+          find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crmable-ruby4-dependencies
+          path: ${{ runner.temp }}/crmable-deps/
+          if-no-files-found: error
+          retention-days: 3
+          compression-level: 0
