@@ -1,0 +1,2 @@
+class ScimUser < ApplicationRecord
+end
