@@ -34,23 +34,76 @@ bundle exec rails runner 'ScimDirectory.find_or_create_by!(tenant_key: "r3-okta"
 # Keep raw process logs out of GitHub artifacts and console.
 env -u LAB_OKTA_TOKEN -u LAB_ENTRA_TOKEN bundle exec puma -C /dev/null -b tcp://127.0.0.1:3100 script/provider-lab.ru >"$tmp/puma.log" 2>&1 &
 puma_pid=$!
+origin_ready=0
 for i in $(seq 1 30); do
-  if curl --noproxy '*' --silent --max-time 2 -o /dev/null http://127.0.0.1:3100/; then break; fi
+  if curl --noproxy '*' --silent --max-time 2 -o /dev/null http://127.0.0.1:3100/; then origin_ready=1; break; fi
   kill -0 "$puma_pid" 2>/dev/null || { echo "Origin process exited"; exit 1; }
   sleep 1
 done
+[[ "$origin_ready" == 1 ]] || { echo "Origin readiness failed"; exit 1; }
+LAB_URL=http://127.0.0.1:3100 LAB_CHECK=origin python3 script/provider-lab-verify
 curl --fail --silent --show-error --location --max-time 90 \
   https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64 -o "$tmp/cloudflared"
 printf '%s  %s\n' 51f7c68b57ed7269164075d7e789efce5b59355982f06392deeb037d982a51fd "$tmp/cloudflared" | sha256sum --check
 chmod +x "$tmp/cloudflared"
-env -u LAB_OKTA_TOKEN -u LAB_ENTRA_TOKEN -u CRMABLE_OKTA_TOKEN_SHA256 -u CRMABLE_ENTRA_TOKEN_SHA256 -u SECRET_KEY_BASE -u DATABASE_URL "$tmp/cloudflared" tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:3100 >"$tmp/tunnel.log" 2>&1 &
-tunnel_pid=$!
+# Use a clean home/config directory; Quick Tunnels must not inherit named-tunnel config.
+mkdir -p "$tmp/home"
 export LAB_URL=""
-for i in $(seq 1 45); do
-  LAB_URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$tmp/tunnel.log" | head -n1 || true)"
-  [[ -n "$LAB_URL" ]] && break
-  kill -0 "$tunnel_pid" 2>/dev/null || { echo "Tunnel process exited"; exit 1; }
-  sleep 2
+tunnel_diagnostic() {
+  # Emit only fixed categories, never raw lines, URLs, identifiers or credentials.
+  python3 - "$tmp/tunnel.log" "$LAB_EVIDENCE/tunnel.jsonl" "$1" "$2" <<'PY'
+import json, re, sys
+from pathlib import Path
+log = Path(sys.argv[1]).read_text(errors="replace") if Path(sys.argv[1]).exists() else ""
+patterns = {
+    "cli_argument": r"flag provided but not defined|unknown flag|incorrect usage",
+    "config": r"configuration file|config\.ya?ml|origin certificate|cert\.pem",
+    "rate_limit": r"429|too many requests|rate.limit",
+    "service_error": r"502|503|504|service unavailable|bad gateway",
+    "quick_tunnel_request": r"failed to request|failed to create|quick tunnel.*error|quick tunnel.*failed",
+    "dns": r"no such host|dns.*fail|lookup.*timeout|could not resolve",
+    "connectivity": r"i/o timeout|network is unreachable|connection refused|connectivity.*fail|precheck.*fail",
+    "tls": r"x509|certificate.*verify|tls.*handshake",
+    "transport": r"quic|http2|http/2|7844",
+    "registered_connection": r"registered tunnel connection",
+}
+categories = [name for name, pattern in patterns.items() if re.search(pattern, log, re.I)]
+record = {"attempt": int(sys.argv[3]), "result": sys.argv[4], "categories": categories,
+          "log_present": bool(log)}
+with open(sys.argv[2], "a") as f:
+    f.write(json.dumps(record) + "\n")
+print(json.dumps(record))
+PY
+}
+for attempt in 1 2; do
+  : > "$tmp/tunnel.log"
+  # Keep provider secrets and GitHub runtime environment out of cloudflared.
+  # Use the documented minimal Quick Tunnel command on the second attempt.
+  args=(tunnel --no-autoupdate --url http://127.0.0.1:3100)
+  if [[ "$attempt" == 1 ]]; then args+=(--protocol http2); fi
+  env -i HOME="$tmp/home" PATH="$PATH" "$tmp/cloudflared" "${args[@]}" >"$tmp/tunnel.log" 2>&1 &
+  tunnel_pid=$!
+  result=timeout
+  for i in $(seq 1 45); do
+    LAB_URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$tmp/tunnel.log" | head -n1 || true)"
+    if ! kill -0 "$tunnel_pid" 2>/dev/null; then
+      result=exited
+      LAB_URL=""
+      break
+    fi
+    if [[ "$LAB_URL" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]]; then
+      result=url_obtained
+      break
+    fi
+    sleep 2
+  done
+  tunnel_diagnostic "$attempt" "$result"
+  [[ "$result" == url_obtained ]] && break
+  kill "$tunnel_pid" 2>/dev/null || true
+  wait "$tunnel_pid" 2>/dev/null || true
+  tunnel_pid=""
+  LAB_URL=""
+  [[ "$attempt" == 1 ]] && sleep 5
 done
 [[ "$LAB_URL" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]] || { echo "No temporary tunnel URL"; exit 1; }
 python3 script/provider-lab-verify
