@@ -1,0 +1,70 @@
+#!/usr/bin/env python3
+"""Verify the real public HTTPS path without logging credentials or payloads."""
+import json
+import os
+import ssl
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+base = os.environ["LAB_URL"]
+root = "/scim/v2"
+evidence = Path(os.environ["LAB_EVIDENCE"])
+user_schema = "urn:ietf:params:scim:schemas:core:2.0:User"
+results = []
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+opener = urllib.request.build_opener(NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+def request(path, token=None, method="GET", data=None):
+    headers = {"Content-Type": "application/scim+json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data else None,
+                                 method=method, headers=headers)
+    try:
+        with opener.open(req, timeout=15) as res:
+            return res.status, res.read(262144)
+    except urllib.error.HTTPError as err:
+        return err.code, err.read(262144)
+
+def check(name, response, expected):
+    status, body = response
+    results.append({"scenario": name, "status": status, "expected": expected, "passed": status == expected})
+    (evidence / "smoke.json").write_text(json.dumps(results, indent=2) + "\n")
+    if status != expected:
+        raise SystemExit(f"{name}: expected {expected}, got {status}")
+    print(f"{name}: {status}")
+    return body
+
+okta = os.environ["LAB_OKTA_TOKEN"]
+entra = os.environ["LAB_ENTRA_TOKEN"]
+for attempt in range(30):
+    try:
+        if request(root + "/ServiceProviderConfig", okta)[0] == 200:
+            break
+    except (OSError, urllib.error.URLError):
+        pass
+    time.sleep(2)
+else:
+    raise SystemExit("Public HTTPS SCIM readiness failed")
+
+check("login route blocked", request("/"), 404)
+check("missing credential", request(root + "/Users"), 401)
+check("invalid credential", request(root + "/Users", "invalid"), 401)
+for name, token in (("okta scope", okta), ("entra scope", entra)):
+    check(name + " discovery", request(root + "/ServiceProviderConfig", token), 200)
+    check(name + " list", request(root + "/Users", token), 200)
+
+if os.environ["LAB_MODE"] == "smoke":
+    row = json.loads(check("synthetic user create", request(root + "/Users", okta, "POST",
+        {"schemas": [user_schema], "userName": "https-smoke@example.test", "active": True}), 201))
+    path = root + "/Users/" + row["id"]
+    check("same directory read", request(path, okta), 200)
+    check("cross-directory read denied", request(path, entra), 404)
+    check("synthetic user delete", request(path, okta, "DELETE"), 204)
+    check("deleted user absent", request(path, okta), 404)
