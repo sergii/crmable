@@ -1,0 +1,2 @@
+class ScimMembership < ApplicationRecord
+end

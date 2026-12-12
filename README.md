@@ -2,7 +2,7 @@
 
 A minimal Rails reference application for enterprise identity and access management.
 
-Ruby 4, Rails 8.1, PostgreSQL. Local authentication is the foundation; organizations, SCIM (Scimable), SSO and group synchronization are planned. Not production ready.
+Ruby 4, Rails 8.1, PostgreSQL. Local authentication plus an opt-in SCIM acceptance endpoint using the pinned Scimable gem. The directory store is intentionally separate from local login accounts. Full organization membership, SSO and application-role mapping remain planned. Not production ready.
 
 ## Run locally
 
@@ -14,6 +14,6 @@ bin/rails server
 bin/rails test
 ```
 
-Use a local PostgreSQL server or set `DATABASE_URL`. No default credentials or public registration. Do not expose this development instance to an identity provider yet.
+Use a local PostgreSQL server or set `DATABASE_URL`. No default credentials or public registration. The SCIM endpoint is disabled by default. See [R3 acceptance runbook](docs/scim-acceptance.md) for disposable PostgreSQL and HTTPS setup, scope and limitations.
 
 MIT licensed.

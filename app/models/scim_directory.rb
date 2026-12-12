@@ -1,0 +1,2 @@
+class ScimDirectory < ApplicationRecord
+end
