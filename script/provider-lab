@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+export LAB_MODE="${LAB_MODE:-smoke}"
+export LAB_EVIDENCE="$PWD/lab-evidence"
+mkdir -p "$LAB_EVIDENCE"
+printf '{"mode":"%s","commit":"%s","provider_acceptance":"not_run"}\n' "$LAB_MODE" "$(git rev-parse HEAD)" > "$LAB_EVIDENCE/run.json"
+tmp="$(mktemp -d)"
+puma_pid="" tunnel_pid=""
+cleanup() {
+  if [[ -n "$tunnel_pid" ]]; then kill "$tunnel_pid" 2>/dev/null || true; fi
+  if [[ -n "$puma_pid" ]]; then kill "$puma_pid" 2>/dev/null || true; fi
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 130' INT TERM
+
+if [[ "$LAB_MODE" == smoke ]]; then
+  export LAB_OKTA_TOKEN="$(openssl rand -hex 32)"
+  export LAB_ENTRA_TOKEN="$(openssl rand -hex 32)"
+elif [[ "$LAB_MODE" == live ]]; then
+  [[ "${LAB_OKTA_TOKEN:-}" =~ ^[A-Za-z0-9_-]{43,128}$ && "${LAB_ENTRA_TOKEN:-}" =~ ^[A-Za-z0-9_-]{43,128}$ ]] || { echo "Configure two high-entropy lab secrets first"; exit 1; }
+  [[ "$LAB_OKTA_TOKEN" != "$LAB_ENTRA_TOKEN" ]] || exit 1
+else
+  exit 1
+fi
+export CRMABLE_OKTA_TOKEN_SHA256="$(printf %s "$LAB_OKTA_TOKEN" | sha256sum | cut -d' ' -f1)"
+export CRMABLE_ENTRA_TOKEN_SHA256="$(printf %s "$LAB_ENTRA_TOKEN" | sha256sum | cut -d' ' -f1)"
+export CRMABLE_SCIM_ENABLED=1 RAILS_ENV=production RAILS_LOG_LEVEL=fatal CRMABLE_PUBLIC_HOST=localhost
+export SECRET_KEY_BASE="$(openssl rand -hex 64)"
+bundle exec rails db:migrate >/dev/null
+bundle exec rails runner 'ScimDirectory.find_or_create_by!(tenant_key: "r3-okta", directory_key: "okta"); ScimDirectory.find_or_create_by!(tenant_key: "r3-entra", directory_key: "entra")' >/dev/null
+# Keep raw process logs out of GitHub artifacts and console.
+bundle exec puma -C /dev/null -b tcp://127.0.0.1:3100 script/provider-lab.ru >"$tmp/puma.log" 2>&1 &
+puma_pid=$!
+for i in $(seq 1 30); do
+  if curl --noproxy '*' --silent --max-time 2 -o /dev/null http://127.0.0.1:3100/; then break; fi
+  kill -0 "$puma_pid" 2>/dev/null || { echo "Origin process exited"; exit 1; }
+  sleep 1
+done
+curl --fail --silent --show-error --location --max-time 90 \
+  https://github.com/cloudflare/cloudflared/releases/download/2026.11.0/cloudflared-linux-amd64 -o "$tmp/cloudflared"
+printf '%s  %s\n' 51f7c68b57ed7269164075d7e789efce5b59355982f06392deeb037d982a51fd "$tmp/cloudflared" | sha256sum --check
+chmod +x "$tmp/cloudflared"
+"$tmp/cloudflared" tunnel --no-autoupdate --protocol http2 --url http://127.0.0.1:3100 >"$tmp/tunnel.log" 2>&1 &
+tunnel_pid=$!
+export LAB_URL=""
+for i in $(seq 1 45); do
+  LAB_URL="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$tmp/tunnel.log" | head -n1 || true)"
+  [[ -n "$LAB_URL" ]] && break
+  kill -0 "$tunnel_pid" 2>/dev/null || { echo "Tunnel process exited"; exit 1; }
+  sleep 2
+done
+[[ "$LAB_URL" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]] || { echo "No temporary tunnel URL"; exit 1; }
+python3 script/provider-lab-verify
+if [[ "$LAB_MODE" == live ]]; then
+  printf 'Temporary SCIM base URL: %s/scim/v2\n' "$LAB_URL"
+  printf 'Temporary SCIM base URL: %s/scim/v2\n' "$LAB_URL" >> "$GITHUB_STEP_SUMMARY"
+  minutes="${LAB_MINUTES:-30}"
+  [[ "$minutes" =~ ^(30|60|120)$ ]] || exit 1
+  for ((i=0; i<minutes; i++)); do
+    kill -0 "$puma_pid" && kill -0 "$tunnel_pid" || exit 1
+    sleep 60
+  done
+fi
+# Stop incoming traffic before collecting bounded, aggregate-only state.
+kill "$tunnel_pid" 2>/dev/null || true
+tunnel_pid=""
+kill "$puma_pid" 2>/dev/null || true
+puma_pid=""
+bundle exec rails runner 'puts JSON.generate(%w[okta entra].to_h { |d| k = {tenant_key: "r3-#{d}", directory_key: d}; [d, {users: ScimUser.where(k).count, active: ScimUser.where(k).where(active: true).count, groups: ScimGroup.where(k).count, memberships: ScimMembership.where(k).count}] })' > "$LAB_EVIDENCE/counts.json"
