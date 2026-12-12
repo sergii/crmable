@@ -59,7 +59,7 @@ class ScimAcceptanceTest < ActionDispatch::IntegrationTest
     ENV["CRMABLE_OKTA_TOKEN_SHA256"] = ENV["CRMABLE_ENTRA_TOKEN_SHA256"]
     request_scim(:get, "/Users", "entra", expected: 401)
     ENV.delete("CRMABLE_SCIM_ENABLED")
-    request_scim(:get, "/Users", "entra", expected: 404)
+    assert_equal "Not found", request_scim(:get, "/Users", "entra", expected: 404)
   end
 
   private
@@ -72,7 +72,10 @@ class ScimAcceptanceTest < ActionDispatch::IntegrationTest
     process method, ROOT + path, params: data&.to_json,
       headers: { "Authorization" => "Bearer #{TOKENS.fetch(name, "invalid")}", "Content-Type" => "application/scim+json" }
     assert_equal expected, response.status, response.body.first(500)
-    response.body.empty? ? nil : JSON.parse(response.body)
+    return nil if response.body.empty?
+    return response.body unless response.media_type == "application/scim+json"
+
+    JSON.parse(response.body)
   end
 
   def patch_scim(path, name, op, attribute, value, include_value: true)
