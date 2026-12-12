@@ -39,3 +39,32 @@ jobs:
           name: crmable-schema
           path: db/schema.rb
           if-no-files-found: error
+  render-start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17.12-trixie
+        env:
+          POSTGRES_USER: crmable
+          POSTGRES_PASSWORD: ci_only
+          POSTGRES_DB: crmable_render_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U crmable -d crmable_render_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://crmable:ci_only@127.0.0.1:5432/crmable_render_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          bundler: '4.0.20'
+          bundler-cache: true
+      - run: bash -n script/render-start script/render-start-test
+      - run: bash script/render-start-test
