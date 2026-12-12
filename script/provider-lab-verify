@@ -1,0 +1,126 @@
+#!/usr/bin/env python3
+"""Verify the real public HTTPS path without logging credentials or payloads."""
+import json
+import os
+import re
+import socket
+import ssl
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+base = os.environ["LAB_URL"]
+origin = os.environ.get("LAB_CHECK") == "origin"
+if origin and base != "http://127.0.0.1:3100":
+    raise SystemExit("Origin check must be loopback only")
+if not origin and not base.startswith("https://"):
+    raise SystemExit("Public check requires HTTPS")
+root = "/scim/v2"
+evidence = Path(os.environ["LAB_EVIDENCE"])
+user_schema = "urn:ietf:params:scim:schemas:core:2.0:User"
+results = []
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect(), urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+
+def request(path, token=None, method="GET", data=None):
+    headers = {"Content-Type": "application/scim+json"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    req = urllib.request.Request(base + path, data=json.dumps(data).encode() if data else None,
+                                 method=method, headers=headers)
+    try:
+        with opener.open(req, timeout=15) as res:
+            return res.status, res.read(262144)
+    except urllib.error.HTTPError as err:
+        return err.code, err.read(262144)
+
+def check(name, response, expected):
+    status, body = response
+    results.append({"scenario": name, "status": status, "expected": expected, "passed": status == expected})
+    (evidence / ("origin-smoke.json" if origin else "smoke.json")).write_text(json.dumps(results, indent=2) + "\n")
+    if status != expected:
+        raise SystemExit(f"{name}: expected {expected}, got {status}")
+    print(f"{name}: {status}")
+    return body
+
+okta = os.environ["LAB_OKTA_TOKEN"]
+entra = os.environ["LAB_ENTRA_TOKEN"]
+# Record bounded status/error categories only; no exception text, headers, or bodies.
+def error_category(exc):
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
+    if isinstance(reason, ssl.SSLError):
+        return "tls"
+    if isinstance(reason, socket.gaierror):
+        return "dns"
+    if isinstance(reason, TimeoutError):
+        return "timeout"
+    if isinstance(reason, ConnectionRefusedError):
+        return "connection_refused"
+    if isinstance(reason, ConnectionResetError):
+        return "connection_reset"
+    return "network"
+
+def origin_requests():
+    log = evidence / "http.jsonl"
+    return len(log.read_bytes().splitlines()) if log.exists() else 0
+
+def readiness():
+    deadline = time.monotonic() + (30 if origin else 90)
+    before = origin_requests()
+    attempt = 0
+    while time.monotonic() < deadline:
+        attempt += 1
+        record = {"phase": "origin" if origin else "public",
+                  "tunnel_attempt": int(os.environ.get("LAB_TUNNEL_ATTEMPT", "0")),
+                  "probe": attempt}
+        ready = False
+        try:
+            status, body = request(root + "/ServiceProviderConfig", okta)
+            record["status"] = status
+            if status == 200:
+                try:
+                    value = json.loads(body)
+                    ready = isinstance(value, dict) and "urn:ietf:params:scim:schemas:core:2.0:ServiceProviderConfig" in value.get("schemas", [])
+                except (ValueError, TypeError):
+                    pass
+                record["valid_discovery"] = ready
+            elif status in (403, 429, 502, 503, 504, 530):
+                match = re.search(rb"(?i)error(?: code)?[ :]+(10[0-9]{2})\\b", body)
+                if match:
+                    record["edge_error_code"] = int(match.group(1))
+        except (OSError, urllib.error.URLError) as exc:
+            record["error"] = error_category(exc)
+        record["origin_requests_since_start"] = origin_requests() - before
+        with (evidence / "readiness.jsonl").open("a") as file:
+            file.write(json.dumps(record) + "\n")
+        print(json.dumps(record), flush=True)
+        if ready:
+            return
+        time.sleep(3)
+    raise SystemExit("Loopback SCIM readiness failed" if origin else "Public HTTPS SCIM readiness failed")
+
+if os.environ.get("LAB_SKIP_READINESS") != "1":
+    readiness()
+if os.environ.get("LAB_READINESS_ONLY") == "1":
+    raise SystemExit(0)
+
+check("login route blocked", request("/"), 404)
+check("missing credential", request(root + "/Users"), 401)
+check("invalid credential", request(root + "/Users", "invalid"), 401)
+for name, token in (("okta scope", okta), ("entra scope", entra)):
+    check(name + " discovery", request(root + "/ServiceProviderConfig", token), 200)
+    check(name + " list", request(root + "/Users", token), 200)
+
+if os.environ["LAB_MODE"] == "smoke":
+    row = json.loads(check("synthetic user create", request(root + "/Users", okta, "POST",
+        {"schemas": [user_schema], "userName": "https-smoke@example.test", "active": True}), 201))
+    path = root + "/Users/" + row["id"]
+    check("same directory read", request(path, okta), 200)
+    check("cross-directory read denied", request(path, entra), 404)
+    check("synthetic user delete", request(path, okta, "DELETE"), 204)
+    check("deleted user absent", request(path, okta), 404)

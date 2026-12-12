@@ -1,0 +1,68 @@
+name: Ephemeral SCIM Lab
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/live-provider-lab.yml'
+      - 'script/provider-lab*'
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [smoke, live]
+        default: smoke
+      minutes:
+        type: choice
+        options: ['30', '60', '120']
+        default: '30'
+permissions:
+  contents: read
+concurrency:
+  group: ephemeral-scim-lab
+  cancel-in-progress: false
+jobs:
+  lab:
+    if: (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 140
+    services:
+      postgres:
+        image: postgres:17.12-trixie
+        env:
+          POSTGRES_USER: crmable
+          POSTGRES_PASSWORD: ci_only
+          POSTGRES_DB: crmable_lab
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U crmable -d crmable_lab"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://crmable:ci_only@127.0.0.1:5432/crmable_lab
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@v1
+        with:
+          bundler: '4.0.20'
+          bundler-cache: true
+      - name: Public HTTPS synthetic smoke
+        if: github.event_name != 'workflow_dispatch' || inputs.mode == 'smoke'
+        run: bash script/provider-lab
+      - name: Live synthetic-data window
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'live' && github.ref == 'refs/heads/main'
+        env:
+          LAB_MODE: live
+          LAB_MINUTES: ${{ inputs.minutes }}
+          LAB_OKTA_TOKEN: ${{ secrets.CRMABLE_LAB_OKTA_TOKEN }}
+          LAB_ENTRA_TOKEN: ${{ secrets.CRMABLE_LAB_ENTRA_TOKEN }}
+        run: bash script/provider-lab
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scim-lab-evidence
+          path: lab-evidence/
+          if-no-files-found: warn
+          retention-days: 14
