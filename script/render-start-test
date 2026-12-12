@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+export PORT=3100 CRMABLE_PUBLIC_HOST=localhost RENDER_EXTERNAL_HOSTNAME=127.0.0.1
+export SECRET_KEY_BASE="$(openssl rand -hex 64)"
+export LAB_EVIDENCE="$(mktemp -d)" LAB_MODE=smoke LAB_CHECK=origin LAB_URL=http://127.0.0.1:3100
+pid=""
+cleanup() {
+  if [[ -n "$pid" ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true; fi
+  rm -rf "$LAB_EVIDENCE"
+}
+trap cleanup EXIT
+launch() {
+  bash script/render-start >"$LAB_EVIDENCE/server.log" 2>&1 &
+  pid=$!
+  for i in $(seq 1 60); do
+    if [[ "$(curl --noproxy '*' -s --max-time 2 -o /dev/null -w '%{http_code}' "$LAB_URL/up" || true)" == 200 ]]; then return; fi
+    kill -0 "$pid" 2>/dev/null || { echo "Render startup exited"; return 1; }
+    sleep 1
+  done
+  echo "Render health check failed"; return 1
+}
+check() {
+  local expected="$1"; shift
+  local actual
+  actual="$(curl --noproxy '*' --silent --max-time 10 -o /dev/null -w '%{http_code}' "$@")"
+  [[ "$actual" == "$expected" ]] || { echo "Expected $expected, got $actual"; exit 1; }
+  echo "HTTP check: $actual"
+}
+export CRMABLE_SCIM_ENABLED=0
+launch
+check 404 "$LAB_URL/scim/v2/Users"
+check 404 "$LAB_URL/"
+check 404 -H 'Host: unexpected.example.test' "$LAB_URL/up"
+kill "$pid"; wait "$pid" || true; pid=""
+export CRMABLE_SCIM_ENABLED=1
+if bash script/render-start >"$LAB_EVIDENCE/invalid.log" 2>&1; then echo "Enabled without digests"; exit 1; fi
+export LAB_OKTA_TOKEN="$(openssl rand -hex 32)" LAB_ENTRA_TOKEN="$(openssl rand -hex 32)"
+export CRMABLE_OKTA_TOKEN_SHA256="$(printf %s "$LAB_OKTA_TOKEN" | sha256sum | cut -d' ' -f1)"
+export CRMABLE_ENTRA_TOKEN_SHA256="$(printf %s "$LAB_ENTRA_TOKEN" | sha256sum | cut -d' ' -f1)"
+launch
+python3 script/provider-lab-verify
+echo "Render startup and isolated SCIM acceptance passed"

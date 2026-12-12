@@ -9,8 +9,24 @@ lock = Mutex.new
 window = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 count = 0
 root = "/scim/v2"
+render = ENV["CRMABLE_RENDER_LAB"] == "1"
+allowed_hosts = [ENV["CRMABLE_PUBLIC_HOST"], ENV["RENDER_EXTERNAL_HOSTNAME"]].compact.freeze
 run lambda { |env|
   path = env.fetch("PATH_INFO", "")
+  if render
+    host = env.fetch("HTTP_HOST", "").downcase.sub(/:\d+\z/, "")
+    unless allowed_hosts.include?(host)
+      next [404, { "content-type" => "text/plain", "cache-control" => "no-store" }, ["Not found"]]
+    end
+    if path == "/up" && env["REQUEST_METHOD"] == "GET"
+      healthy = begin
+        ActiveRecord::Base.connection_pool.with_connection { |db| db.select_value("SELECT 1").to_i == 1 }
+      rescue StandardError
+        false
+      end
+      next [healthy ? 200 : 503, { "content-type" => "text/plain", "cache-control" => "no-store" }, [healthy ? "OK" : "Unavailable"]]
+    end
+  end
   unless path == root || path.start_with?(root + "/")
     next [404, { "content-type" => "text/plain", "cache-control" => "no-store" }, ["Not found"]]
   end
@@ -30,7 +46,7 @@ run lambda { |env|
     next [413, { "content-type" => "text/plain", "cache-control" => "no-store" }, ["Request too large"]]
   end
 
-  # The only origin listener is loopback; no session middleware or access logs.
+  # No Rails session middleware or raw access logs.
   status, headers, body = app.call(env.merge("SCRIPT_NAME" => root, "PATH_INFO" => path.delete_prefix(root)))
   kind = case path.delete_prefix(root)
   when %r{\A/Users(?:/|\z)} then "Users"
@@ -39,8 +55,11 @@ run lambda { |env|
   end
   method = %w[GET POST PUT PATCH DELETE].include?(env["REQUEST_METHOD"]) ? env["REQUEST_METHOD"] : "Other"
   lock.synchronize do
-    File.open(ENV.fetch("LAB_EVIDENCE") + "/http.jsonl", "a") do |file|
-      file.puts JSON.generate(method: method, resource: kind, status: status)
+    evidence = JSON.generate(method: method, resource: kind, status: status)
+    if render
+      $stdout.puts(evidence)
+    else
+      File.open(ENV.fetch("LAB_EVIDENCE") + "/http.jsonl", "a") { |file| file.puts evidence }
     end
   end
   [status, headers, body]

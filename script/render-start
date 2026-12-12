@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+set -euo pipefail
+umask 077
+
+export RAILS_ENV=production RAILS_LOG_LEVEL=fatal CRMABLE_RENDER_LAB=1
+: "${DATABASE_URL:?DATABASE_URL required}"
+: "${SECRET_KEY_BASE:?SECRET_KEY_BASE required}"
+: "${CRMABLE_PUBLIC_HOST:?CRMABLE_PUBLIC_HOST required}"
+: "${PORT:?PORT required}"
+case "${CRMABLE_SCIM_ENABLED:-0}" in
+  0) export CRMABLE_SCIM_ENABLED=0 ;;
+  1)
+    [[ "${CRMABLE_OKTA_TOKEN_SHA256:-}" =~ ^[0-9a-f]{64}$ &&
+       "${CRMABLE_ENTRA_TOKEN_SHA256:-}" =~ ^[0-9a-f]{64}$ &&
+       "$CRMABLE_OKTA_TOKEN_SHA256" != "$CRMABLE_ENTRA_TOKEN_SHA256" ]] ||
+      { echo "Two distinct SCIM credential digests are required"; exit 1; }
+    ;;
+  *) echo "Invalid SCIM enable flag"; exit 1 ;;
+esac
+
+# Free Render instances have no pre-deploy command. Run idempotent setup
+# before opening the listener; a failed migration prevents serving traffic.
+bundle exec rails db:migrate >/dev/null
+bundle exec rails runner 'ScimDirectory.find_or_create_by!(tenant_key: "r3-okta", directory_key: "okta"); ScimDirectory.find_or_create_by!(tenant_key: "r3-entra", directory_key: "entra")' >/dev/null
+
+exec bundle exec puma -C /dev/null -t "1:${RAILS_MAX_THREADS:-2}" -b "tcp://0.0.0.0:$PORT" script/provider-lab.ru

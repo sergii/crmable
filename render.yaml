@@ -1,0 +1,41 @@
+# Disposable R3 SCIM acceptance lab. No production data.
+services:
+  - type: web
+    name: crmable-scim-lab
+    runtime: ruby
+    plan: free
+    region: frankfurt
+    autoDeployTrigger: 'off'
+    buildCommand: bundle install
+    startCommand: bash script/render-start
+    healthCheckPath: /up
+    domains:
+      - scim.crmable.app
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: crmable-scim-db
+          property: connectionString
+      - key: SECRET_KEY_BASE
+        generateValue: true
+      - key: RAILS_ENV
+        value: production
+      - key: RAILS_LOG_LEVEL
+        value: fatal
+      - key: RAILS_MAX_THREADS
+        value: '2'
+      - key: BUNDLE_DEPLOYMENT
+        value: 'true'
+      - key: BUNDLE_WITHOUT
+        value: test
+      - key: CRMABLE_PUBLIC_HOST
+        value: scim.crmable.app
+      - key: CRMABLE_SCIM_ENABLED
+        value: '0'
+
+databases:
+  - name: crmable-scim-db
+    plan: free
+    region: frankfurt
+    postgresMajorVersion: '17'
+    ipAllowList: []
