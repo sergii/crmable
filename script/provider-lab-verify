@@ -9,6 +9,11 @@ import urllib.request
 from pathlib import Path
 
 base = os.environ["LAB_URL"]
+origin = os.environ.get("LAB_CHECK") == "origin"
+if origin and base != "http://127.0.0.1:3100":
+    raise SystemExit("Origin check must be loopback only")
+if not origin and not base.startswith("https://"):
+    raise SystemExit("Public check requires HTTPS")
 root = "/scim/v2"
 evidence = Path(os.environ["LAB_EVIDENCE"])
 user_schema = "urn:ietf:params:scim:schemas:core:2.0:User"
@@ -35,7 +40,7 @@ def request(path, token=None, method="GET", data=None):
 def check(name, response, expected):
     status, body = response
     results.append({"scenario": name, "status": status, "expected": expected, "passed": status == expected})
-    (evidence / "smoke.json").write_text(json.dumps(results, indent=2) + "\n")
+    (evidence / ("origin-smoke.json" if origin else "smoke.json")).write_text(json.dumps(results, indent=2) + "\n")
     if status != expected:
         raise SystemExit(f"{name}: expected {expected}, got {status}")
     print(f"{name}: {status}")
@@ -51,7 +56,7 @@ for attempt in range(30):
         pass
     time.sleep(2)
 else:
-    raise SystemExit("Public HTTPS SCIM readiness failed")
+    raise SystemExit("Loopback SCIM readiness failed" if origin else "Public HTTPS SCIM readiness failed")
 
 check("login route blocked", request("/"), 404)
 check("missing credential", request(root + "/Users"), 401)
