@@ -1,3 +1,11 @@
+GIT
+  remote: https://github.com/sergii/scimable.git
+  revision: b86b4e2d74e58fe0d22db8cc5b676e19d9b4da87
+  ref: b86b4e2d74e58fe0d22db8cc5b676e19d9b4da87
+  specs:
+    scimable (0.0.1.alpha1)
+      json (~> 3.2)
+
 GEM
   remote: https://rubygems.org/
   specs:
@@ -248,6 +256,7 @@ DEPENDENCIES
   pg (= 1.7.1)
   puma (~> 7.0)
   rails (= 8.1.4.1)
+  scimable!
 
 CHECKSUMS
   action_text-trix (2.1.20) sha256=c481f3feb5d34babcc3b6aab78a35e03d9b03eed3c48692f8bab5a2b1e07fc34
