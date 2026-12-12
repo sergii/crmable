@@ -1,0 +1,2 @@
+class ScimGroup < ApplicationRecord
+end
