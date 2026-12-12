@@ -69,3 +69,38 @@ Existing user matching means a scoped directory user, never automatic linking of
 a preexisting local account by email. A rejected provider-required operation is
 a failed scenario; unavailable tenant access is blocked, not passed. No gallery
 publication, new provider support, RLS, or GA/security certification is implied.
+
+## Ephemeral GitHub Actions laboratory
+
+The workflow `.github/workflows/live-provider-lab.yml` runs a short public HTTPS
+smoke test on repository-owned PRs changing the lab. After merge, use Actions >
+Ephemeral SCIM Lab > Run workflow on main. Choose smoke first. It creates an
+empty PostgreSQL service, generates random disposable credentials, runs only the
+SCIM Rack mount on loopback, and opens a temporary Quick Tunnel. It verifies TLS,
+discovery, authenticated list, credential rejection, login-route rejection,
+scoped create/read/delete and cross-directory denial. No real IdP is involved.
+
+For live mode, first verify the smoke result and configure two separate GitHub
+Actions repository secrets, CRMABLE_LAB_OKTA_TOKEN and CRMABLE_LAB_ENTRA_TOKEN,
+using independently generated high-entropy URL-safe values (43–128 characters).
+Keep the original values in your trusted secret manager for entry into the
+respective test IdP. Never share them in chat, workflow inputs or logs. Select a
+30, 60 or 120 minute window on main; the temporary base URL is printed in the job
+summary. Use only synthetic directory objects. The public repository's workflow
+logs and artifacts are not private. Only method, resource category, status,
+smoke outcomes and aggregate database counts are retained; no raw HTTP payloads,
+query strings, identifiers or credentials. No credential is output by the job.
+
+Live mode validates public HTTPS connection, then allows provider requests for the
+selected interval. It does not automatically assert the 24 live scenarios; record
+provider-side evidence separately. The process-local global request budget is a
+lab guard, not edge DoS protection. No full Rails login surface is exposed. The
+Quick Tunnel has no uptime guarantee and changes URL each run. If it cannot be
+established or the provider rejects it, report blocked and consider a named tunnel
+or short-lived hosted service. Cancel the job to shut down the runner and tunnel;
+normal exit collects aggregate evidence and removes local temporary files. A
+cancelled run may not retain complete evidence. Do not deploy customer data.
+
+Cloudflared Linux x64 2026.11.0 is pinned to its published SHA-256 from
+https://github.com/cloudflare/cloudflared/releases/tag/2026.11.0. No Cloudflare
+account or purchased VPS is required for the Quick Tunnel experiment.
