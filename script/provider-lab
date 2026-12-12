@@ -98,15 +98,22 @@ for attempt in 1 2; do
     sleep 2
   done
   tunnel_diagnostic "$attempt" "$result"
-  [[ "$result" == url_obtained ]] && break
+  if [[ "$result" == url_obtained ]]; then
+    if LAB_TUNNEL_ATTEMPT="$attempt" LAB_READINESS_ONLY=1 python3 script/provider-lab-verify; then
+      result=https_ready
+      tunnel_diagnostic "$attempt" "$result"
+      break
+    fi
+    tunnel_diagnostic "$attempt" public_readiness_failed
+  fi
   kill "$tunnel_pid" 2>/dev/null || true
   wait "$tunnel_pid" 2>/dev/null || true
   tunnel_pid=""
   LAB_URL=""
   [[ "$attempt" == 1 ]] && sleep 5
 done
-[[ "$LAB_URL" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]] || { echo "No temporary tunnel URL"; exit 1; }
-python3 script/provider-lab-verify
+[[ "$result" == https_ready && "$LAB_URL" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]] || { echo "Public HTTPS unavailable after bounded tunnel attempts"; exit 1; }
+LAB_SKIP_READINESS=1 python3 script/provider-lab-verify
 if [[ "$LAB_MODE" == live ]]; then
   printf 'Temporary SCIM base URL: %s/scim/v2\n' "$LAB_URL"
   printf 'Temporary SCIM base URL: %s/scim/v2\n' "$LAB_URL" >> "$GITHUB_STEP_SUMMARY"
