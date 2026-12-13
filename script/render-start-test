@@ -46,7 +46,8 @@ python3 - <<'PY'
 import json, os, urllib.request, urllib.error
 payload = {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
            "userName": "diagnostic-private-marker@example.test",
-           "name": {"givenName": "diagnostic-private-marker"}}
+           "name": {"givenName": "diagnostic-private-marker"},
+           "unsupportedField": "diagnostic-private-marker"}
 req = urllib.request.Request(os.environ["LAB_URL"] + "/scim/v2/Users",
     data=json.dumps(payload).encode(), method="POST",
     headers={"Content-Type": "application/scim+json",
@@ -56,7 +57,7 @@ try:
 except urllib.error.HTTPError as exc:
     assert exc.code == 400, exc.code
 else:
-    raise AssertionError("Unsupported profile must still fail closed")
+    raise AssertionError("Unknown attributes must still fail closed")
 PY
 grep -q '"event":"scim_create_rejected"' "$LAB_EVIDENCE/server.log"
 grep -q '"givenName":"string"' "$LAB_EVIDENCE/server.log"

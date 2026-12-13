@@ -60,3 +60,7 @@ Unknown names are counted, values are never emitted, and the SCIM response
 is unchanged. Disable the flag and redeploy after collecting the failure shape.
 Do not use this diagnostic mode with real customer data. A captured shape is
 not a complete raw request or proof of the exact rejected attribute.
+
+## Okta profile acceptance
+
+Scimable is pinned to a2ed3a99a4bd8810311ef6d30ca3faf5acb86cdc. The additive migration introduces nullable case-exact external_id and non-null JSON scim_profile, without linking local login users. The explicit Okta create-only compatibility option discards a validated unused password without passing it to host policy or storage. Profile filtering is not broadly enabled by JSON storage; supported filters remain bounded by the adapter mapping. Keep diagnostics disabled on Render. Real Okta retry and scoped resource verification are required before OKTA-02 can pass.

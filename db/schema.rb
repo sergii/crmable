@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_12_150000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_13_030000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -46,6 +46,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_12_150000) do
     t.string "user_name", null: false, collation: "C"
     t.string "name_key", null: false, collation: "C"
     t.boolean "active", default: true, null: false
+    t.string "external_id", collation: "C"
+    t.json "scim_profile", default: {}, null: false
+    t.index ["tenant_key", "directory_key", "external_id"], name: "scim_users_scope_external_id"
     t.index ["tenant_key", "directory_key", "name_key"], name: "scim_users_scope_name", unique: true
     t.index ["tenant_key", "directory_key", "scim_id"], name: "scim_users_scope_id", unique: true
   end
