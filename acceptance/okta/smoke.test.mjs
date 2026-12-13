@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser } from './smoke.mjs';
+import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser, groupReadiness } from './smoke.mjs';
 
 test('snapshot preserves bounded scalar attributes and omits nulls',()=>{
   assert.deepEqual(boundedRestoreProfile({givenName:'Alice',active:true,count:0,department:null}),{givenName:'Alice',active:true,count:0});
@@ -65,4 +65,15 @@ test('baseline independently checks exact profile and unique scoped filter resul
   for(const change of [{name:{givenName:'Alice',familyName:'Wrong'}},{emails:[]},{password:'fake'}]){
     await assert.rejects(readBackUser({...args,fetcher:async()=>({status:200,json:async()=>({...user,...change})})}),/mismatch/);
   }
+});
+
+test('group preflight distinguishes push groups from app assignment groups',()=>{
+  const baseline={features:['GROUP_PUSH'],assignedGroups:[{id:'assignment'}],mappings:[],sourceGroups:[],downstreamGroups:[],assignmentGroupId:'assignment'};
+  assert.deepEqual(groupReadiness(baseline),{groupPushEnabled:true,assignmentGroupNotPushed:true,dedicatedSourceCount:0,dedicatedSourceNotAssigned:true,dedicatedMappingCount:0,dedicatedDownstreamCount:0});
+  const group={id:'push',type:'OKTA_GROUP',profile:{name:'Scimable Acceptance Push'}};
+  assert.equal(groupReadiness({...baseline,sourceGroups:[group],assignedGroups:[{id:'push'}]}).dedicatedSourceNotAssigned,false);
+  assert.equal(groupReadiness({...baseline,mappings:[{sourceGroupId:'assignment'}]}).assignmentGroupNotPushed,false);
+  assert.equal(groupReadiness({...baseline,features:[]}).groupPushEnabled,false);
+  assert.equal(groupReadiness({...baseline,sourceGroups:[group,group]}).dedicatedSourceCount,2);
+  assert.equal(groupReadiness({...baseline,sourceGroups:[group],mappings:[{sourceGroupId:'push'}]}).dedicatedMappingCount,1);
 });

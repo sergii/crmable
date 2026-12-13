@@ -1,5 +1,5 @@
 import { appendFileSync } from 'node:fs';
-const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified'];
+const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight'];
 let mode;
 if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
   mode = process.env.MANUAL_MODE;
