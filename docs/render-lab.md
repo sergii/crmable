@@ -49,3 +49,14 @@ Render free service sleeps after 15 minutes and may take about a minute to wake;
 wake it before manual IdP tests. Free PostgreSQL expires after 30 days. No SLA
 or production use; do not upgrade paid resources without explicit approval.
 See https://render.com/docs/free and docs/scim-acceptance.md.
+
+## Temporary Okta create diagnostics
+
+The first live Okta connection succeeded but user creation returned HTTP 400.
+For synthetic test data only, set CRMABLE_SCIM_DIAGNOSTICS=1 and redeploy to
+record known attribute names and JSON types for rejected POST /Users requests.
+Only bytes already read by the protocol are inspected, capped at 128 KiB.
+Unknown names are counted, values are never emitted, and the SCIM response
+is unchanged. Disable the flag and redeploy after collecting the failure shape.
+Do not use this diagnostic mode with real customer data. A captured shape is
+not a complete raw request or proof of the exact rejected attribute.

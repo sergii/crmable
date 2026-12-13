@@ -3,6 +3,7 @@
 # Dedicated disposable Rack entrypoint. Do not expose the Rails login app.
 require_relative "../config/environment"
 require "stringio"
+require_relative "scim-lab-diagnostics"
 
 app = ScimAcceptance.new
 lock = Mutex.new
@@ -47,7 +48,16 @@ run lambda { |env|
   end
 
   # No Rails session middleware or raw access logs.
-  status, headers, body = app.call(env.merge("SCRIPT_NAME" => root, "PATH_INFO" => path.delete_prefix(root)))
+  capture = if render && ENV["CRMABLE_SCIM_DIAGNOSTICS"] == "1" &&
+      env["REQUEST_METHOD"] == "POST" && path == root + "/Users" && env["rack.input"]
+    ScimLabDiagnostics::Input.new(env["rack.input"])
+  end
+  forwarded = env.merge("SCRIPT_NAME" => root, "PATH_INFO" => path.delete_prefix(root))
+  forwarded["rack.input"] = capture if capture
+  status, headers, body = app.call(forwarded)
+  if capture && status == 400
+    lock.synchronize { $stdout.puts(JSON.generate(ScimLabDiagnostics.record(capture, body))) }
+  end
   kind = case path.delete_prefix(root)
   when %r{\A/Users(?:/|\z)} then "Users"
   when %r{\A/Groups(?:/|\z)} then "Groups"
