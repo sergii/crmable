@@ -5,6 +5,7 @@ permissions: {}
 jobs:
   smoke:
     if: github.repository == 'sergii/crmable' && github.ref == 'refs/heads/main'
+    environment: okta-acceptance
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
