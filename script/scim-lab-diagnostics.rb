@@ -68,7 +68,8 @@ module ScimLabDiagnostics
     end
   end
 
-  def self.record(input, body)
+  def self.record(input, body, operation: :create)
+    event = operation == :replace ? "scim_replace_rejected" : "scim_create_rejected"
     error_type = "other"
     if body.is_a?(Array) && body.length == 1 && body.first.is_a?(String) && body.first.bytesize <= 4096
       parsed = JSON.parse(body.first, max_nesting: 8)
@@ -76,7 +77,7 @@ module ScimLabDiagnostics
       error_type = candidate if ERROR_TYPES.include?(candidate)
     end
     payload = input.captured
-    result = { event: "scim_create_rejected", status: 400, scim_type: error_type }
+    result = { event: event, status: 400, scim_type: error_type }
     result[:shape] = if payload.empty?
       "unavailable"
     else
@@ -84,6 +85,6 @@ module ScimLabDiagnostics
     end
     result
   rescue StandardError
-    { event: "scim_create_rejected", status: 400, shape: "unavailable" }
+    { event: event, status: 400, shape: "unavailable" }
   end
 end
