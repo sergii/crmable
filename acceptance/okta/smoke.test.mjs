@@ -92,3 +92,44 @@ test('group lifecycle refuses existing namespace before any write',async()=>{
   await assert.rejects(exerciseGroupLifecycle({api,scimGet:async()=>assert.fail('must not reach SCIM'),uid:'00uAlice',scimId:'alice',appId:'0oaApp',assignmentGroupId:'00gAssignment',marker:'crmable-r3-00000000-0000-4000-8000-000000000000'}),/namespace not empty/);
   assert.ok(calls.length>0);
 });
+
+test('group lifecycle proves resumed membership convergence and deletes only its owned objects',async()=>{
+  const name='Scimable Acceptance Push',renamed=name+' Renamed',marker='crmable-r3-00000000-0000-4000-8000-000000000000';
+  let source=null,mapping=null,downstream=null,sourceMembers=[];
+  const calls=[];
+  const copy=x=>structuredClone(x);
+  const response=(status,body)=>({status,body:copy(body),hasNext:false});
+  const sync=()=>{if(mapping?.status==='ACTIVE')downstream={id:'scimGroup',displayName:source.profile.name,schemas:['urn:ietf:params:scim:schemas:core:2.0:Group'],members:sourceMembers.map(()=>({value:'scimAlice'}))};};
+  const api=async(method,path,payload)=>{
+    calls.push([method,path]);
+    const url=new URL(path,'https://example.test'),p=url.pathname;
+    if(method==='GET'){
+      if(p==='/api/v1/groups')return response(200,source&&url.searchParams.get('search')==='profile.name eq '+JSON.stringify(source.profile.name)?[source]:[]);
+      if(p.endsWith('/mappings'))return response(200,mapping?[mapping]:[]);
+      if(p.endsWith('/mappings/map1'))return mapping?response(200,mapping):response(404,null);
+      if(p==='/api/v1/groups/00gTest/apps')return response(200,[]);
+      if(p==='/api/v1/groups/00gTest/users')return response(200,sourceMembers);
+      if(p==='/api/v1/groups/00gTest')return source?response(200,source):response(404,null);
+    }
+    if(method==='POST'&&p==='/api/v1/groups'){source={id:'00gTest',type:'OKTA_GROUP',profile:payload.profile};return response(200,source);}
+    if(method==='POST'&&p.endsWith('/mappings')){assert.equal(payload.sourceGroupId,'00gTest');mapping={id:'map1',sourceGroupId:'00gTest',targetGroupId:'00gTarget',status:'ACTIVE'};sync();return response(201,mapping);}
+    if(p==='/api/v1/groups/00gTest/users/00uAlice'){sourceMembers=method==='PUT'?[{id:'00uAlice'}]:[];sync();return response(204,null);}
+    if(method==='PUT'&&p==='/api/v1/groups/00gTest'){source.profile=payload.profile;sync();return response(200,source);}
+    if(method==='PATCH'&&p.endsWith('/mappings/map1')){mapping.status=payload.status;sync();return response(200,mapping);}
+    if(method==='DELETE'&&p.endsWith('/mappings/map1')){assert.equal(url.searchParams.get('deleteTargetGroup'),'true');assert.equal(mapping.status,'INACTIVE');mapping=null;downstream=null;return response(204,null);}
+    if(method==='DELETE'&&p==='/api/v1/groups/00gTest'){assert.equal(mapping,null);source=null;return response(204,null);}
+    assert.fail('unexpected operation '+method+' '+path);
+  };
+  const scimGet=async(path)=>{
+    const url=new URL(path,'https://example.test');
+    if(url.pathname==='/Groups/scimGroup')return downstream?response(200,downstream):response(404,null);
+    assert.equal(url.pathname,'/Groups');
+    const rows=downstream&&url.searchParams.get('filter')==='displayName eq '+JSON.stringify(downstream.displayName)?[downstream]:[];
+    return response(200,{schemas:['urn:ietf:params:scim:api:messages:2.0:ListResponse'],Resources:rows,totalResults:rows.length});
+  };
+  await exerciseGroupLifecycle({api,scimGet,uid:'00uAlice',scimId:'scimAlice',appId:'0oaApp',assignmentGroupId:'00gAssignment',marker,attempts:2,pause:async()=>{}});
+  assert.equal(source,null);assert.equal(mapping,null);assert.equal(downstream,null);
+  assert.equal(calls.filter(([m,p])=>m==='PUT'&&p.endsWith('/users/00uAlice')).length,2);
+  assert.equal(calls.filter(([m,p])=>m==='DELETE'&&p.endsWith('/users/00uAlice')).length,2);
+  assert.ok(calls.every(([,p])=>!p.includes('00gAssignment')));
+});

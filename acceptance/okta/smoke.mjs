@@ -101,7 +101,7 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
     for(let i=0;i<attempts;i++){if(await fn())return; if(i+1<attempts)await pause();}
     throw new Error(label);
   }
-  let gid,mid,did,mappingAttempted=false;
+  let gid,mid,did,targetId,mappingAttempted=false;
   const profile=n=>({profile:{name:n,description:marker}});
   async function ownSource(){
     const r=await get(sourcePath(gid));
@@ -118,7 +118,7 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
   }
   async function ownMapping(){
     const r=await get(maps+'/'+mid);
-    check(r.status===200&&r.body?.id===mid&&r.body.sourceGroupId===gid,'mapping ownership unproven');return r.body;
+    check(r.status===200&&r.body?.id===mid&&r.body.sourceGroupId===gid&&(!targetId||r.body.targetGroupId===targetId),'mapping ownership unproven');return r.body;
   }
   async function verify(n,members){
     await until(async()=>{
@@ -153,6 +153,7 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
     mid=pushed.body.id;
     await ownMapping();
     await verify(name,[]);
+    await until(async()=>{const m=await ownMapping();check(m.status!=='ERROR','mapping error');if(m.status!=='ACTIVE'||!validId(m.targetGroupId))return false;targetId=m.targetGroupId;return true;},'target mapping identity not confirmed');
     log('Group push create and empty SCIM readback: PASS');
     await ownSource();
     check((await api('PUT',sourcePath(gid)+'/users/'+uid)).status===204,'add member rejected');
@@ -170,11 +171,19 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
     log('Group rename and stable SCIM ID: PASS');
     await ownMapping();
     check((await api('PATCH',maps+'/'+mid,{status:'INACTIVE'})).status===200,'mapping pause rejected');
+    await until(async()=>{const m=await ownMapping();check(m.status!=='ERROR','mapping error');return m.status==='INACTIVE';},'mapping not inactive');
+    await ownSource();
+    check((await api('PUT',sourcePath(gid)+'/users/'+uid)).status===204,'paused member add rejected');
+    await until(async()=>{const users=await oktaList(sourcePath(gid)+'/users?limit=100');return users.length===1&&users[0].id===uid;},'source membership not observed');
+    await verify(renamed,[]);
     check((await api('PATCH',maps+'/'+mid,{status:'ACTIVE'})).status===200,'mapping resume rejected');
     await until(async()=>{const m=await ownMapping();check(m.status!=='ERROR','mapping error');return m.status==='ACTIVE';},'mapping not active');
+    await verify(renamed,[scimId]);
+    await ownSource();
+    check((await api('DELETE',sourcePath(gid)+'/users/'+uid)).status===204,'resync member removal rejected');
     await verify(renamed,[]);
     log('Group repeat synchronization and uniqueness: PASS');
-  }catch(e){primary=e;}
+  }catch(e){primary=e;if(!gid)log('Group creation not confirmed; inspect dedicated namespace before retry');}
   finally{
     if(gid){
       try{
@@ -186,7 +195,7 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
             mid=rows[0].id;
             const m=await ownMapping();
             // Only delete target if independently bound to this run's created group.
-            check(did&&validId(did),'downstream ownership unconfirmed; manual cleanup required');
+            check(did&&validId(did)&&targetId&&m.targetGroupId===targetId,'downstream ownership unconfirmed; manual cleanup required');
             if(m.status==='ACTIVE'){
               check((await api('PATCH',maps+'/'+mid,{status:'INACTIVE'})).status===200,'mapping pause rejected');
             }
@@ -201,7 +210,7 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
             },'downstream deletion not observed');
             log('Group mapping and downstream deletion: PASS');
           }else{
-            check(!mid&&(await downstreamList(name)).length===0&&(await downstreamList(renamed)).length===0,'ambiguous mapping creation; manual cleanup required');
+            throw new Error('ambiguous mapping creation; manual cleanup required');
           }
         }
         await ownSource();
