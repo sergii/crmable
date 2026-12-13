@@ -9,7 +9,7 @@ on:
         description: 'Read-only baseline, permission preflight, reversible profile or app lifecycle test'
         type: choice
         default: read-only
-        options: [read-only, preflight, profile-update, app-lifecycle-preflight, app-lifecycle, user-readback, profile-update-verified, app-lifecycle-verified, group-preflight, group-lifecycle]
+        options: [read-only, preflight, profile-update, app-lifecycle-preflight, app-lifecycle, user-readback, profile-update-verified, app-lifecycle-verified, group-preflight, group-lifecycle, group-recovery]
 permissions: {}
 concurrency:
   group: okta-acceptance
@@ -32,7 +32,7 @@ jobs:
         run: |
           node --input-type=module <<'REQUEST'
           import { appendFileSync } from 'node:fs';
-          const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle'];
+          const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery'];
           let mode;
           if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
             mode = process.env.MANUAL_MODE;
@@ -56,7 +56,7 @@ jobs:
             throw new Error('Unsupported event');
           }
           if (!allowed.includes(mode)) throw new Error('Unsupported scenario');
-          if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+          if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle','group-recovery'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
           appendFileSync(process.env.GITHUB_OUTPUT,'mode='+mode+'\n');
           console.log('Resolved scenario: '+mode);
           REQUEST
@@ -71,7 +71,7 @@ jobs:
         env:
           OKTA_PRIVATE_JWK: ${{ secrets.OKTA_PRIVATE_JWK }}
           ACCEPTANCE_MODE: ${{ needs.resolve.outputs.mode }}
-          CRMABLE_OKTA_READBACK_TOKEN: ${{ (needs.resolve.outputs.mode == 'user-readback' || needs.resolve.outputs.mode == 'profile-update-verified' || needs.resolve.outputs.mode == 'app-lifecycle-verified' || needs.resolve.outputs.mode == 'group-preflight' || needs.resolve.outputs.mode == 'group-lifecycle') && secrets.CRMABLE_OKTA_READBACK_TOKEN || '' }}
+          CRMABLE_OKTA_READBACK_TOKEN: ${{ (needs.resolve.outputs.mode == 'user-readback' || needs.resolve.outputs.mode == 'profile-update-verified' || needs.resolve.outputs.mode == 'app-lifecycle-verified' || needs.resolve.outputs.mode == 'group-preflight' || needs.resolve.outputs.mode == 'group-lifecycle' || needs.resolve.outputs.mode == 'group-recovery') && secrets.CRMABLE_OKTA_READBACK_TOKEN || '' }}
         run: |
           node --input-type=module <<'JS'
           import { createPrivateKey, generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
@@ -151,6 +151,69 @@ jobs:
               group.members.every(m=>memberIds.includes(m?.value))&&
               new Set(group.members.map(m=>m?.value)).size===memberIds.length);
           }
+          // Recover only an empty, unlinked synthetic source left by the recorded failed run.
+          // A name match alone is never authorization to delete an object.
+          export async function recoverOrphanGroup({api,scimGet,appId,assignmentGroupId,log=()=>{},
+            pause=()=>new Promise(r=>setTimeout(r,3000)),attempts=20}){
+            check(/^0oa[A-Za-z0-9]+$/.test(appId)&&/^00g[A-Za-z0-9]+$/.test(assignmentGroupId),'invalid lab identifiers');
+            const get=path=>api('GET',path);
+            const maps='/api/v1/apps/'+appId+'/group-push/mappings';
+            const name=groupNames[0];
+            async function list(path){
+              const r=await get(path);
+              check(r.status===200&&Array.isArray(r.body)&&!r.hasNext,'incomplete recovery inventory');
+              return r.body;
+            }
+            async function sources(n){
+              const rows=await list('/api/v1/groups?'+new URLSearchParams({search:'profile.name eq '+JSON.stringify(n),limit:'100'}));
+              check(rows.every(g=>g?.profile?.name===n),'unexpected recovery source');return rows;
+            }
+            async function noTargets(){
+              for(const n of groupNames){
+                const r=await scimGet('/Groups?'+new URLSearchParams({filter:'displayName eq '+JSON.stringify(n),startIndex:'1',count:'100'}));
+                check(r.status===200&&Array.isArray(r.body?.schemas)&&r.body.schemas.includes(listSchema)&&
+                  Array.isArray(r.body.Resources)&&r.body.totalResults===0&&r.body.Resources.length===0,'downstream recovery namespace not empty');
+              }
+              check((await sources(groupNames[1])).length===0,'renamed source exists');
+            }
+            await noTargets();
+            const rows=await sources(name);
+            check(rows.length<=1,'ambiguous recovery source');
+            if(!rows.length){log('Group recovery: PASS (already clean)');return;}
+            const candidate=rows[0],gid=candidate.id,path='/api/v1/groups/'+gid;
+            // Restrict this cleanup to the observed run #3 creation window, not other lab objects.
+            const from=Date.parse('2026-12-13T16:20:54Z'),to=Date.parse('2026-12-13T16:20:57Z');
+            const owned=g=>g?.id===gid&&/^00g[A-Za-z0-9]+$/.test(gid)&&gid!==assignmentGroupId&&
+              g.type==='OKTA_GROUP'&&g.profile?.name===name&&
+              /^crmable-r3-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(g.profile?.description||'')&&
+              Date.parse(g.created)>=from&&Date.parse(g.created)<=to;
+            check(owned(candidate),'recovery source not owned by recorded run');
+            const verify=async()=>{
+              const r=await get(path);
+              check(r.status===200&&owned(r.body)&&r.body.profile.description===candidate.profile.description,'recovery ownership changed');
+              check((await list(path+'/users?limit=2')).length===0,'recovery source has members');
+              check((await list(path+'/apps?limit=2')).length===0,'recovery source has app assignments');
+              const all=await list(maps+'?limit=100');
+              check(!all.some(m=>m.sourceGroupId===gid||m.sourceGroupId===assignmentGroupId),'recovery source or assignment group mapped');
+              check((await list(maps+'?'+new URLSearchParams({sourceGroupId:gid,limit:'100'}))).length===0,'recovery source has push mapping');
+              await noTargets();
+            };
+            await verify();
+            await verify();
+            log('Group recovery ownership and empty namespace: PASS');
+            check((await api('DELETE',path)).status===204,'recovery delete rejected');
+            for(let i=0;i<attempts;i++){
+              const r=await get(path);
+              check([200,404].includes(r.status),'recovery readback rejected');
+              if(r.status===404&&(await sources(name)).length===0){
+                await noTargets();
+                log('Group recovery deletion and clean namespace: PASS');return;
+              }
+              if(i+1<attempts)await pause();
+            }
+            throw new Error('recovery deletion unconfirmed');
+          }
+
           export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assignmentGroupId,marker,
             log=()=>{},pause=()=>new Promise(r=>setTimeout(r,3000)),attempts=30}){
             check(/^00u[A-Za-z0-9]+$/.test(uid)&&validId(scimId)&&/^0oa[A-Za-z0-9]+$/.test(appId)&&
@@ -307,15 +370,16 @@ jobs:
             const tokenUrl = origin + '/oauth2/v1/token';
             const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
             const requestedMode = process.env.ACCEPTANCE_MODE;
-            if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle'].includes(requestedMode)) throw new Error('Invalid mode');
-            if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle'].includes(requestedMode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
-            const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle'].includes(requestedMode);
+            if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery'].includes(requestedMode)) throw new Error('Invalid mode');
+            if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle','group-recovery'].includes(requestedMode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+            const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery'].includes(requestedMode);
             const mode=requestedMode.replace(/-verified$/,'');
             const readbackToken=verifyDownstream?process.env.CRMABLE_OKTA_READBACK_TOKEN:undefined;
             delete process.env.CRMABLE_OKTA_READBACK_TOKEN;
             if (mode === 'profile-update' || mode === 'preflight') scopes.push('okta.users.manage');
             if (mode === 'preflight' || mode === 'app-lifecycle') scopes.push('okta.apps.manage');
             if(mode==='group-lifecycle')scopes.push('okta.apps.manage','okta.groups.manage');
+            if(mode==='group-recovery')scopes.push('okta.groups.manage');
             const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
             const now = () => Math.floor(Date.now() / 1000);
             let stage = 'secret';
@@ -488,7 +552,16 @@ jobs:
                   stage='independent baseline readback';
                   await verifyUser(true,'Alice','baseline');
                 }
-                if(mode==='group-lifecycle'){
+                if(mode==='group-recovery'){
+                  stage='group orphan recovery';
+                  requireCondition(app.body.features?.includes('GROUP_PUSH'));
+                  await recoverOrphanGroup({api,appId,assignmentGroupId:matches[0].id,log:console.log,scimGet:async path=>{
+                    const response=await fetch('https://scim.crmable.app/scim/v2'+path,{method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),headers:{Accept:'application/scim+json',Authorization:'Bearer '+readbackToken}});
+                    return {status:response.status,body:await readJson(response)};
+                  }});
+                  stage='group recovery final user baseline';
+                  await verifyUser(true,'Alice','baseline');
+                }else if(mode==='group-lifecycle'){
                   stage='group lifecycle';
                   requireCondition(app.body.features?.includes('GROUP_PUSH'));
                   await exerciseGroupLifecycle({api,uid,scimId:assignment.body.externalId,appId,assignmentGroupId:matches[0].id,
