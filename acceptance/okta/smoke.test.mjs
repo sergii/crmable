@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser, groupReadiness, exactGroup, exerciseGroupLifecycle, recoverOrphanGroup } from './smoke.mjs';
+import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser, groupReadiness, exactGroup, exerciseGroupLifecycle, recoverOrphanGroup, exerciseSecurity } from './smoke.mjs';
 
 test('snapshot preserves bounded scalar attributes and omits nulls',()=>{
   assert.deepEqual(boundedRestoreProfile({givenName:'Alice',active:true,count:0,department:null}),{givenName:'Alice',active:true,count:0});
@@ -215,4 +215,35 @@ test('run eight recovery only accepts a recorded empty renamed orphan',async()=>
   for(const config of [{change,members:[{id:'00uAlice'}]},{change,mappings:[{sourceGroupId:'00gOrphan'}]},{change:{...change,created:'2026-12-13T22:00:00Z'}}]){
     const bad=recoveryFixture(config);await assert.rejects(bad.run());assert.equal(bad.deletes.length,0);
   }
+});
+
+test('security runner uses fixed origin, verifies rollback, denies credentials and cleans owned resources',async()=>{
+  const token='a'.repeat(48),marker='00000000-0000-4000-8000-000000000000',rows=new Map(),logs=[];
+  const userSchema='urn:ietf:params:scim:schemas:core:2.0:User',groupSchema='urn:ietf:params:scim:schemas:core:2.0:Group',errorSchema='urn:ietf:params:scim:api:messages:2.0:Error';
+  const response=(status,body)=>({status,json:async()=>body});
+  const error=status=>response(status,{schemas:[errorSchema],status:String(status)});
+  const fetcher=async(url,options)=>{
+    assert.ok(url.startsWith('https://scim.crmable.app/scim/v2/'));
+    assert.equal(options.redirect,'error');
+    if(options.headers.Authorization!=='Bearer '+token)return error(401);
+    const u=new URL(url),p=u.pathname.replace('/scim/v2',''),kind=p.split('/')[1];
+    if(p==='/ServiceProviderConfig')return response(200,{});
+    if(options.method==='POST'){
+      const body=JSON.parse(options.body),id=kind==='Users'?'user-a':'group-a';
+      const row={...body,id,...(kind==='Groups'?{members:[]}:{})};rows.set(p+'/'+id,row);return response(201,row);
+    }
+    if(options.method==='GET'&&u.searchParams.has('filter')){
+      const Resources=[...rows].filter(([key])=>key.startsWith(p+'/')).map(([,v])=>v);
+      return response(200,{schemas:['urn:ietf:params:scim:api:messages:2.0:ListResponse'],Resources,totalResults:Resources.length});
+    }
+    if(options.method==='GET')return rows.has(p)?response(200,rows.get(p)):error(404);
+    if(options.method==='PATCH'){assert.equal(JSON.parse(options.body).Operations.length,2);return error(400);}
+    if(options.method==='DELETE'){assert.ok(rows.delete(p));return response(204,null);}
+    assert.fail('unexpected request');
+  };
+  assert.deepEqual(await exerciseSecurity({token,marker,fetcher,log:x=>logs.push(x)}),{crossDirectory:'blocked',revocation:'not-run'});
+  assert.equal(rows.size,0);
+  assert.ok(logs.includes('Security group PATCH rollback: PASS'));
+  assert.ok(logs.some(x=>x.includes('BLOCKED')));
+  await assert.rejects(exerciseSecurity({token,secondToken:token,marker,fetcher}));
 });
