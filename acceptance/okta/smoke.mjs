@@ -46,15 +46,31 @@ export async function readBackUser({token,id,active,givenName,familyName,email,u
   }
 }
 
+// Read-only group inventory for the isolated acceptance app. No identifiers or names are logged.
+export function groupReadiness({features,assignedGroups,mappings,sourceGroups,downstreamGroups,assignmentGroupId}) {
+  const source=sourceGroups.filter(g=>g?.profile?.name==='Scimable Acceptance Push'&&g.type==='OKTA_GROUP');
+  const sourceId=source.length===1?source[0].id:null;
+  const linked=sourceId?mappings.filter(m=>m.sourceGroupId===sourceId):[];
+  const downstream=downstreamGroups.filter(g=>g?.displayName==='Scimable Acceptance Push');
+  return {
+    groupPushEnabled:features.includes('GROUP_PUSH'),
+    assignmentGroupNotPushed:!mappings.some(m=>m.sourceGroupId===assignmentGroupId),
+    dedicatedSourceCount:source.length,
+    dedicatedSourceNotAssigned:!sourceId||!assignedGroups.some(g=>g.id===sourceId),
+    dedicatedMappingCount:linked.length,
+    dedicatedDownstreamCount:downstream.length
+  };
+}
+
 export async function run() {
   const origin = 'https://integrator-9459477.okta.com';
   const clientId = '0oa1ax1mky91ShGI9698';
   const tokenUrl = origin + '/oauth2/v1/token';
   const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
   const requestedMode = process.env.ACCEPTANCE_MODE;
-  if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified'].includes(requestedMode)) throw new Error('Invalid mode');
+  if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight'].includes(requestedMode)) throw new Error('Invalid mode');
   if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified'].includes(requestedMode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
-  const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified'].includes(requestedMode);
+  const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified','group-preflight'].includes(requestedMode);
   const mode=requestedMode.replace(/-verified$/,'');
   const readbackToken=verifyDownstream?process.env.CRMABLE_OKTA_READBACK_TOKEN:undefined;
   delete process.env.CRMABLE_OKTA_READBACK_TOKEN;
@@ -232,7 +248,34 @@ export async function run() {
         stage='independent baseline readback';
         await verifyUser(true,'Alice','baseline');
       }
-      if(mode==='user-readback'){
+      if(mode==='group-preflight'){
+        stage='group push inventory';
+        const assigned=await get('/api/v1/apps/'+appId+'/groups?limit=100');
+        const mappings=await get('/api/v1/apps/'+appId+'/group-push/mappings?limit=100');
+        const sources=await get('/api/v1/groups?'+new URLSearchParams({search:'profile.name eq "Scimable Acceptance Push"',limit:'100'}));
+        for(const [label,result] of [['App assigned groups',assigned],['Group push mappings',mappings],['Dedicated source lookup',sources]]){
+          console.log(label+': HTTP '+result.status);
+          requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
+        }
+        stage='independent SCIM group inventory';
+        const query=new URLSearchParams({filter:'displayName eq "Scimable Acceptance Push"',startIndex:'1',count:'100'});
+        const response=await fetch('https://scim.crmable.app/scim/v2/Groups?'+query,{
+          method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),
+          headers:{Accept:'application/scim+json',Authorization:'Bearer '+readbackToken}
+        });
+        console.log('SCIM group inventory: HTTP '+response.status);
+        requireCondition(response.status===200);
+        const list=await readJson(response);
+        requireCondition(Array.isArray(list?.schemas)&&list.schemas.includes('urn:ietf:params:scim:api:messages:2.0:ListResponse')&&
+          Array.isArray(list.Resources)&&list.totalResults===list.Resources.length&&
+          list.Resources.every(g=>g?.displayName==='Scimable Acceptance Push'&&Array.isArray(g.schemas)&&g.schemas.includes('urn:ietf:params:scim:schemas:core:2.0:Group')));
+        const readiness=groupReadiness({features:Array.isArray(app.body.features)?app.body.features:[],
+          assignedGroups:assigned.body,mappings:mappings.body,sourceGroups:sources.body,downstreamGroups:list.Resources,assignmentGroupId:matches[0].id});
+        for(const [label,value] of Object.entries(readiness))console.log('Group readiness '+label+': '+value);
+        requireCondition(readiness.groupPushEnabled&&readiness.assignmentGroupNotPushed&&readiness.dedicatedSourceNotAssigned&&
+          readiness.dedicatedSourceCount<=1&&readiness.dedicatedMappingCount<=1&&readiness.dedicatedDownstreamCount<=1);
+        console.log('Group inventory: PASS (no mutations; lifecycle not yet tested)');
+      }else if(mode==='user-readback'){
         console.log('Readback only: PASS (no mutations)');
       }else if(mode==='profile-update'){
         stage='profile-update readiness';

@@ -29,3 +29,7 @@ Missing credentials fail closed before any writes. Original provider-only
 scenarios remain available and must not be counted as independent readback.
 
 Baseline readback also verifies last name, mapped email, absence of a password attribute and exactly one matching userName via a scoped SCIM list. The credential is supplied only to the three verified modes. This is not a proof of every profile attribute or direct database state.
+
+## Group acceptance preflight
+
+Use group-preflight to inspect GROUP_PUSH support, app-assigned groups, existing push mappings and the exact synthetic source and downstream name Scimable Acceptance Push. Existing Scimable Acceptance Users is reserved for user isolation, never for Group Push. Only existing read scopes and the existing SCIM GET verifier credential are used; no group creation, linking, membership updates or deletion. Pagination or unexpected duplicate state fails closed. A passing inventory is not group lifecycle acceptance. Source: https://help.okta.com/en-us/content/topics/users-groups-profiles/app-assignments-group-push.htm and https://developer.okta.com/docs/api/openapi/okta-management/management/tags/grouppushmapping .
