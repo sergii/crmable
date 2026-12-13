@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser, groupReadiness } from './smoke.mjs';
+import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser, groupReadiness, exactGroup, exerciseGroupLifecycle } from './smoke.mjs';
 
 test('snapshot preserves bounded scalar attributes and omits nulls',()=>{
   assert.deepEqual(boundedRestoreProfile({givenName:'Alice',active:true,count:0,department:null}),{givenName:'Alice',active:true,count:0});
@@ -76,4 +76,19 @@ test('group preflight distinguishes push groups from app assignment groups',()=>
   assert.equal(groupReadiness({...baseline,features:[]}).groupPushEnabled,false);
   assert.equal(groupReadiness({...baseline,sourceGroups:[group,group]}).dedicatedSourceCount,2);
   assert.equal(groupReadiness({...baseline,sourceGroups:[group],mappings:[{sourceGroupId:'push'}]}).dedicatedMappingCount,1);
+});
+
+test('group readback rejects duplicate, wrong IDs, wrong name and unrelated members',()=>{
+  const expected={id:'group-1',name:'Scimable Acceptance Push',memberIds:['alice']};
+  const group={id:'group-1',displayName:expected.name,schemas:['urn:ietf:params:scim:schemas:core:2.0:Group'],members:[{value:'alice'}]};
+  assert.equal(exactGroup(group,expected),true);
+  for(const change of [{id:'other'},{displayName:'wrong'},{members:[{value:'other'}]},{members:[{value:'alice'},{value:'alice'}]},{members:[]},{schemas:[]}]){
+    assert.equal(exactGroup({...group,...change},expected),false);
+  }
+});
+test('group lifecycle refuses existing namespace before any write',async()=>{
+  const calls=[];
+  const api=async(method,path)=>{calls.push(method);assert.equal(method,'GET');return {status:200,body:path.includes('search=')?[{profile:{name:'Scimable Acceptance Push'}}]:[],hasNext:false};};
+  await assert.rejects(exerciseGroupLifecycle({api,scimGet:async()=>assert.fail('must not reach SCIM'),uid:'00uAlice',scimId:'alice',appId:'0oaApp',assignmentGroupId:'00gAssignment',marker:'crmable-r3-00000000-0000-4000-8000-000000000000'}),/namespace not empty/);
+  assert.ok(calls.length>0);
 });
