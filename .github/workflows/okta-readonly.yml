@@ -9,7 +9,7 @@ on:
         description: 'Read-only baseline, permission preflight, reversible profile or app lifecycle test'
         type: choice
         default: read-only
-        options: [read-only, preflight, profile-update, app-lifecycle-preflight, app-lifecycle, user-readback, profile-update-verified, app-lifecycle-verified, group-preflight]
+        options: [read-only, preflight, profile-update, app-lifecycle-preflight, app-lifecycle, user-readback, profile-update-verified, app-lifecycle-verified, group-preflight, group-lifecycle]
 permissions: {}
 concurrency:
   group: okta-acceptance
@@ -32,7 +32,7 @@ jobs:
         run: |
           node --input-type=module <<'REQUEST'
           import { appendFileSync } from 'node:fs';
-          const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight'];
+          const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle'];
           let mode;
           if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
             mode = process.env.MANUAL_MODE;
@@ -56,7 +56,7 @@ jobs:
             throw new Error('Unsupported event');
           }
           if (!allowed.includes(mode)) throw new Error('Unsupported scenario');
-          if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+          if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
           appendFileSync(process.env.GITHUB_OUTPUT,'mode='+mode+'\n');
           console.log('Resolved scenario: '+mode);
           REQUEST
@@ -65,13 +65,13 @@ jobs:
     if: github.repository == 'sergii/crmable' && github.ref == 'refs/heads/main'
     environment: okta-acceptance
     runs-on: ubuntu-24.04
-    timeout-minutes: 12
+    timeout-minutes: 25
     steps:
       - name: Verify Okta OAuth and selected acceptance scenario
         env:
           OKTA_PRIVATE_JWK: ${{ secrets.OKTA_PRIVATE_JWK }}
           ACCEPTANCE_MODE: ${{ needs.resolve.outputs.mode }}
-          CRMABLE_OKTA_READBACK_TOKEN: ${{ (needs.resolve.outputs.mode == 'user-readback' || needs.resolve.outputs.mode == 'profile-update-verified' || needs.resolve.outputs.mode == 'app-lifecycle-verified' || needs.resolve.outputs.mode == 'group-preflight') && secrets.CRMABLE_OKTA_READBACK_TOKEN || '' }}
+          CRMABLE_OKTA_READBACK_TOKEN: ${{ (needs.resolve.outputs.mode == 'user-readback' || needs.resolve.outputs.mode == 'profile-update-verified' || needs.resolve.outputs.mode == 'app-lifecycle-verified' || needs.resolve.outputs.mode == 'group-preflight' || needs.resolve.outputs.mode == 'group-lifecycle') && secrets.CRMABLE_OKTA_READBACK_TOKEN || '' }}
         run: |
           node --input-type=module <<'JS'
           import { createPrivateKey, generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
@@ -138,20 +138,184 @@ jobs:
             };
           }
 
+          // All mutations are confined to a newly created, marker-owned synthetic group.
+          export const groupNames=['Scimable Acceptance Push','Scimable Acceptance Push Renamed'];
+          const groupSchema='urn:ietf:params:scim:schemas:core:2.0:Group';
+          const listSchema='urn:ietf:params:scim:api:messages:2.0:ListResponse';
+          const validId=id=>typeof id==='string'&&/^[A-Za-z0-9_-]{1,128}$/.test(id);
+          const check=(ok,label)=>{if(!ok)throw new Error(label);};
+          export function exactGroup(group,{id,name,memberIds}){
+            return Boolean(group&&validId(group.id)&&(!id||group.id===id)&&
+              Array.isArray(group.schemas)&&group.schemas.includes(groupSchema)&&group.displayName===name&&
+              Array.isArray(group.members)&&group.members.length===memberIds.length&&
+              group.members.every(m=>memberIds.includes(m?.value))&&
+              new Set(group.members.map(m=>m?.value)).size===memberIds.length);
+          }
+          export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assignmentGroupId,marker,
+            log=()=>{},pause=()=>new Promise(r=>setTimeout(r,3000)),attempts=30}){
+            check(/^00u[A-Za-z0-9]+$/.test(uid)&&validId(scimId)&&/^0oa[A-Za-z0-9]+$/.test(appId)&&
+              /^00g[A-Za-z0-9]+$/.test(assignmentGroupId)&&/^crmable-r3-[a-f0-9-]{36}$/.test(marker),'invalid lab identifiers');
+            const [name,renamed]=groupNames;
+            const maps='/api/v1/apps/'+appId+'/group-push/mappings';
+            const get=path=>api('GET',path);
+            const sourcePath=id=>'/api/v1/groups/'+id;
+            async function oktaList(path){
+              const r=await get(path);check(r.status===200&&Array.isArray(r.body)&&!r.hasNext,'incomplete Okta list');return r.body;
+            }
+            async function sourceList(n){
+              const rows=await oktaList('/api/v1/groups?'+new URLSearchParams({search:'profile.name eq '+JSON.stringify(n),limit:'100'}));
+              check(rows.every(g=>g?.profile?.name===n),'unexpected source lookup');return rows;
+            }
+            async function downstreamList(n){
+              const r=await scimGet('/Groups?'+new URLSearchParams({filter:'displayName eq '+JSON.stringify(n),startIndex:'1',count:'100'}));
+              check(r.status===200&&Array.isArray(r.body?.schemas)&&r.body.schemas.includes(listSchema)&&
+                Array.isArray(r.body.Resources)&&r.body.totalResults===r.body.Resources.length&&
+                r.body.Resources.every(g=>validId(g.id)&&g.displayName===n&&g.schemas?.includes(groupSchema)), 'incomplete SCIM group list');
+              return r.body.Resources;
+            }
+            async function until(fn,label){
+              for(let i=0;i<attempts;i++){if(await fn())return; if(i+1<attempts)await pause();}
+              throw new Error(label);
+            }
+            let gid,mid,did,targetId,mappingAttempted=false;
+            const profile=n=>({profile:{name:n,description:marker}});
+            async function ownSource(){
+              const r=await get(sourcePath(gid));
+              check(r.status===200&&r.body?.id===gid&&r.body.type==='OKTA_GROUP'&&
+                groupNames.includes(r.body.profile?.name)&&r.body.profile?.description===marker&&gid!==assignmentGroupId,'source ownership unproven');
+              const assigned=await oktaList(sourcePath(gid)+'/apps?limit=100');
+              check(assigned.length===0,'test group assigned to app');
+              return r.body;
+            }
+            async function mappingList(){
+              const rows=await oktaList(maps+'?'+new URLSearchParams({sourceGroupId:gid,limit:'100'}));
+              check(rows.every(m=>m.sourceGroupId===gid&&validId(m.id))&&rows.length<=1,'mapping ownership ambiguous');
+              return rows;
+            }
+            async function ownMapping(){
+              const r=await get(maps+'/'+mid);
+              check(r.status===200&&r.body?.id===mid&&r.body.sourceGroupId===gid&&(!targetId||r.body.targetGroupId===targetId),'mapping ownership unproven');return r.body;
+            }
+            async function verify(n,members){
+              await until(async()=>{
+                const rows=await downstreamList(n);
+                check(rows.length<=1,'duplicate downstream group');
+                if(!rows.length)return false;
+                if(did)check(rows[0].id===did,'downstream identity changed');
+                if(!exactGroup(rows[0],{id:did,name:n,memberIds:members}))return false;
+                const detail=await scimGet('/Groups/'+encodeURIComponent(rows[0].id));
+                if(detail.status===404)return false;
+                check(detail.status===200,'SCIM group detail rejected');
+                if(!exactGroup(detail.body,{id:rows[0].id,name:n,memberIds:members}))return false;
+                did=rows[0].id;return true;
+              },'downstream group state not observed');
+            }
+            const allMappings=await oktaList(maps+'?limit=100');
+            check(!allMappings.some(m=>m.sourceGroupId===assignmentGroupId),'assignment group is pushed');
+            for(const n of groupNames)check((await sourceList(n)).length===0&&(await downstreamList(n)).length===0,'test namespace not empty');
+            log('Group lifecycle clean namespace: PASS');
+            let primary,cleanup;
+            try{
+              const created=await api('POST','/api/v1/groups',profile(name));
+              check(created.status===200&&/^00g[A-Za-z0-9]+$/.test(created.body?.id)&&created.body.type==='OKTA_GROUP'&&
+                created.body.profile?.name===name&&created.body.profile?.description===marker,'source creation unconfirmed');
+              gid=created.body.id;
+              await ownSource();
+              check((await oktaList(sourcePath(gid)+'/users?limit=100')).length===0,'source group is not empty');
+              log('Group source create: PASS');
+              mappingAttempted=true;
+              const pushed=await api('POST',maps,{sourceGroupId:gid,targetGroupName:name,status:'ACTIVE'});
+              check([200,201].includes(pushed.status)&&validId(pushed.body?.id)&&pushed.body.sourceGroupId===gid,'mapping creation unconfirmed');
+              mid=pushed.body.id;
+              await ownMapping();
+              await verify(name,[]);
+              await until(async()=>{const m=await ownMapping();check(m.status!=='ERROR','mapping error');if(m.status!=='ACTIVE'||!validId(m.targetGroupId))return false;targetId=m.targetGroupId;return true;},'target mapping identity not confirmed');
+              log('Group push create and empty SCIM readback: PASS');
+              await ownSource();
+              check((await api('PUT',sourcePath(gid)+'/users/'+uid)).status===204,'add member rejected');
+              await verify(name,[scimId]);
+              log('Group member add and independent readback: PASS');
+              await ownSource();
+              check((await api('DELETE',sourcePath(gid)+'/users/'+uid)).status===204,'remove member rejected');
+              await verify(name,[]);
+              log('Group member removal and independent readback: PASS');
+              await ownSource();
+              const updated=await api('PUT',sourcePath(gid),profile(renamed));
+              check(updated.status===200&&updated.body?.id===gid&&updated.body.profile?.name===renamed,'rename rejected');
+              await verify(renamed,[]);
+              check((await downstreamList(name)).length===0,'old downstream name still present');
+              log('Group rename and stable SCIM ID: PASS');
+              await ownMapping();
+              check((await api('PATCH',maps+'/'+mid,{status:'INACTIVE'})).status===200,'mapping pause rejected');
+              await until(async()=>{const m=await ownMapping();check(m.status!=='ERROR','mapping error');return m.status==='INACTIVE';},'mapping not inactive');
+              await ownSource();
+              check((await api('PUT',sourcePath(gid)+'/users/'+uid)).status===204,'paused member add rejected');
+              await until(async()=>{const users=await oktaList(sourcePath(gid)+'/users?limit=100');return users.length===1&&users[0].id===uid;},'source membership not observed');
+              await verify(renamed,[]);
+              check((await api('PATCH',maps+'/'+mid,{status:'ACTIVE'})).status===200,'mapping resume rejected');
+              await until(async()=>{const m=await ownMapping();check(m.status!=='ERROR','mapping error');return m.status==='ACTIVE';},'mapping not active');
+              await verify(renamed,[scimId]);
+              await ownSource();
+              check((await api('DELETE',sourcePath(gid)+'/users/'+uid)).status===204,'resync member removal rejected');
+              await verify(renamed,[]);
+              log('Group repeat synchronization and uniqueness: PASS');
+            }catch(e){primary=e;if(!gid)log('Group creation not confirmed; inspect dedicated namespace before retry');}
+            finally{
+              if(gid){
+                try{
+                  await ownSource();
+                  if(mappingAttempted){
+                    const rows=await mappingList();
+                    if(mid)check(rows.length===1&&rows[0].id===mid,'mapping missing or changed');
+                    if(rows.length){
+                      mid=rows[0].id;
+                      const m=await ownMapping();
+                      // Only delete target if independently bound to this run's created group.
+                      check(did&&validId(did)&&targetId&&m.targetGroupId===targetId,'downstream ownership unconfirmed; manual cleanup required');
+                      if(m.status==='ACTIVE'){
+                        check((await api('PATCH',maps+'/'+mid,{status:'INACTIVE'})).status===200,'mapping pause rejected');
+                      }
+                      await until(async()=>['INACTIVE','ERROR'].includes((await ownMapping()).status),'mapping not deletable');
+                      const candidates=(await downstreamList(name)).concat(await downstreamList(renamed));
+                      check(candidates.length===1&&candidates[0].id===did,'downstream deletion ownership unproven');
+                      check((await api('DELETE',maps+'/'+mid+'?deleteTargetGroup=true')).status===204,'mapping deletion rejected');
+                      await until(async()=>{
+                        const detail=await scimGet('/Groups/'+encodeURIComponent(did));
+                        check([200,404].includes(detail.status),'SCIM deletion check rejected');
+                        return detail.status===404&&(await downstreamList(name)).length===0&&(await downstreamList(renamed)).length===0;
+                      },'downstream deletion not observed');
+                      log('Group mapping and downstream deletion: PASS');
+                    }else{
+                      throw new Error('ambiguous mapping creation; manual cleanup required');
+                    }
+                  }
+                  await ownSource();
+                  check((await mappingList()).length===0,'source still mapped');
+                  check((await api('DELETE',sourcePath(gid))).status===204,'source deletion rejected');
+                  await until(async()=>{const r=await get(sourcePath(gid));check([200,404].includes(r.status),'source deletion read rejected');return r.status===404;},'source deletion unconfirmed');
+                  log('Group source cleanup: PASS');
+                }catch(e){cleanup=e;log('Group cleanup blocked; inspect dedicated synthetic group in Okta');}
+              }
+            }
+            if(primary||cleanup)throw new Error((primary?'Group lifecycle failed':'Group lifecycle completed')+(cleanup?'; cleanup blocked':''));
+            check(gid&&mid&&did,'incomplete lifecycle');
+          }
+
           export async function run() {
             const origin = 'https://integrator-9459477.okta.com';
             const clientId = '0oa1ax1mky91ShGI9698';
             const tokenUrl = origin + '/oauth2/v1/token';
             const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
             const requestedMode = process.env.ACCEPTANCE_MODE;
-            if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight'].includes(requestedMode)) throw new Error('Invalid mode');
-            if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified'].includes(requestedMode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
-            const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified','group-preflight'].includes(requestedMode);
+            if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle'].includes(requestedMode)) throw new Error('Invalid mode');
+            if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle'].includes(requestedMode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+            const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle'].includes(requestedMode);
             const mode=requestedMode.replace(/-verified$/,'');
             const readbackToken=verifyDownstream?process.env.CRMABLE_OKTA_READBACK_TOKEN:undefined;
             delete process.env.CRMABLE_OKTA_READBACK_TOKEN;
             if (mode === 'profile-update' || mode === 'preflight') scopes.push('okta.users.manage');
             if (mode === 'preflight' || mode === 'app-lifecycle') scopes.push('okta.apps.manage');
+            if(mode==='group-lifecycle')scopes.push('okta.apps.manage','okta.groups.manage');
             const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
             const now = () => Math.floor(Date.now() / 1000);
             let stage = 'secret';
@@ -324,7 +488,18 @@ jobs:
                   stage='independent baseline readback';
                   await verifyUser(true,'Alice','baseline');
                 }
-                if(mode==='group-preflight'){
+                if(mode==='group-lifecycle'){
+                  stage='group lifecycle';
+                  requireCondition(app.body.features?.includes('GROUP_PUSH'));
+                  await exerciseGroupLifecycle({api,uid,scimId:assignment.body.externalId,appId,assignmentGroupId:matches[0].id,
+                    marker:'crmable-r3-'+randomUUID(),log:console.log,scimGet:async path=>{
+                      const response=await fetch('https://scim.crmable.app/scim/v2'+path,{method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),headers:{Accept:'application/scim+json',Authorization:'Bearer '+readbackToken}});
+                      return {status:response.status,body:await readJson(response)};
+                    }});
+                  stage='group lifecycle final user baseline';
+                  await verifyUser(true,'Alice','baseline');
+                  console.log('Group lifecycle acceptance: PASS');
+                }else if(mode==='group-preflight'){
                   stage='group push inventory';
                   const assigned=await get('/api/v1/apps/'+appId+'/groups?limit=100');
                   const mappings=await get('/api/v1/apps/'+appId+'/group-push/mappings?limit=100');
