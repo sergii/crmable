@@ -1,17 +1,27 @@
 name: Okta read-only smoke
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Read-only baseline, permission preflight, or reversible Alice profile test'
+        type: choice
+        default: read-only
+        options: [read-only, preflight, profile-update]
 permissions: {}
+concurrency:
+  group: okta-acceptance
+  cancel-in-progress: false
 jobs:
   smoke:
     if: github.repository == 'sergii/crmable' && github.ref == 'refs/heads/main'
     environment: okta-acceptance
     runs-on: ubuntu-24.04
-    timeout-minutes: 4
+    timeout-minutes: 8
     steps:
-      - name: Verify Okta OAuth and read-only scopes
+      - name: Verify Okta OAuth and selected acceptance scenario
         env:
           OKTA_PRIVATE_JWK: ${{ secrets.OKTA_PRIVATE_JWK }}
+          ACCEPTANCE_MODE: ${{ inputs.mode }}
         run: |
           node --input-type=module <<'JS'
           import { createPrivateKey, generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
@@ -19,6 +29,10 @@ jobs:
           const clientId = '0oa1ax1mky91ShGI9698';
           const tokenUrl = origin + '/oauth2/v1/token';
           const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
+          const mode = process.env.ACCEPTANCE_MODE || 'read-only';
+          if (!['read-only','preflight','profile-update'].includes(mode)) throw new Error('Invalid mode');
+          if (mode !== 'read-only') scopes.push('okta.users.manage');
+          if (mode === 'preflight') scopes.push('okta.apps.manage');
           const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
           const now = () => Math.floor(Date.now() / 1000);
           let stage = 'secret';
@@ -80,7 +94,7 @@ jobs:
             requireCondition(String(tokenBody.token_type).toLowerCase() === 'dpop');
             const actualScopes = new Set(String(tokenBody.scope || '').split(/\s+/));
             requireCondition(scopes.every(scope => actualScopes.has(scope)) && actualScopes.size === scopes.length);
-            console.log('OAuth token: PASS (DPoP, exact four read scopes)');
+            console.log('OAuth token: PASS (DPoP, exact requested scopes: '+scopes.length+')');
             const token=tokenBody.access_token;
             let failed=false;
             for (const [label,path] of [['Users','/api/v1/users?limit=10'],['Groups','/api/v1/groups?limit=10'],['Applications','/api/v1/apps?limit=10'],['System Logs','/api/v1/logs?limit=1']]) {
@@ -103,20 +117,25 @@ jobs:
             requireCondition(!failed);
 
             // Inspect only the synthetic acceptance user's assignment.
-            async function get(path) {
+            async function get(path) { return api('GET',path); }
+            async function api(method,path,payload,etag) {
               const url=origin+path;
               let resourceNonce;
               for(let attempt=0;attempt<3;attempt++){
-                const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(15000),headers:{Accept:'application/json',Authorization:'DPoP '+token,DPoP:proof('GET',url,resourceNonce,token)}});
+                const headers={Accept:'application/json',Authorization:'DPoP '+token,DPoP:proof(method,url,resourceNonce,token)};
+                if(payload)headers['Content-Type']='application/json';
+                if(etag)headers['If-Match']=etag;
+                const response=await fetch(url,{method,redirect:'error',signal:AbortSignal.timeout(15000),headers,...(payload?{body:JSON.stringify(payload)}:{})});
                 const nextNonce=response.headers.get('dpop-nonce');
                 const body=await readJson(response);
-                if(!response.ok && nextNonce && response.status===401 && attempt<2){resourceNonce=nextNonce;continue;}
+                const nonceChallenge=body?.error==='use_dpop_nonce'||/\buse_dpop_nonce\b/.test(response.headers.get('www-authenticate')||'');
+                if(!response.ok && nextNonce && attempt<2 && ((method==='GET'&&response.status===401)||nonceChallenge)){resourceNonce=nextNonce;continue;}
                 if(!response.ok){
                   const code=body?.errorCode;
                   const safeCode=typeof code==='string'&&/^E000[0-9]{4}$/.test(code)?code:safeError(body);
                   console.log('Targeted request error: HTTP '+response.status+' '+safeCode);
                 }
-                return {status:response.status,body,hasNext:/rel="next"/.test(response.headers.get('link')||'')};
+                return {status:response.status,body,etag:response.headers.get('etag'),hasNext:/rel="next"/.test(response.headers.get('link')||'')};
               }
               throw new Error('resource nonce rejected');
             }
@@ -155,7 +174,81 @@ jobs:
             console.log('Provisioning evidence page truncated: '+(history.hasNext?'yes':'no'));
             console.log('Matching provisioning events: '+events.length);
             requireCondition(assignment.status===200);
-            console.log('Read-only smoke: PASS');
+
+            if(mode!=='read-only'){
+              stage='isolated target preflight';
+              requireCondition(assignment.body?.status==='PROVISIONED'&&assignment.body?.syncState==='SYNCHRONIZED'&&typeof assignment.body.externalId==='string'&&assignment.body.externalId.length>0);
+              const groups=await get('/api/v1/users/'+uid+'/groups');
+              requireCondition(groups.status===200&&Array.isArray(groups.body)&&!groups.hasNext);
+              const matches=groups.body.filter(g=>g.profile?.name==='Scimable Acceptance Users'&&g.type==='OKTA_GROUP'&&/^00g[A-Za-z0-9]+$/.test(g.id));
+              requireCondition(matches.length===1);
+              const members=await get('/api/v1/groups/'+matches[0].id+'/users?limit=2');
+              requireCondition(members.status===200&&Array.isArray(members.body)&&!members.hasNext&&members.body.length===1&&members.body[0].id===uid);
+              const app=await get('/api/v1/apps/'+appId);
+              requireCondition(app.status===200&&app.body?.id===appId&&app.body.label==='SCIM 2.0 Test App (Header Auth)');
+              const path='/api/v1/users/'+uid;
+              const current=await get(path);
+              requireCondition(current.status===200&&current.body?.id===uid&&current.body.profile?.login==='alice@crmable.app'&&current.body.profile.firstName==='Alice'&&typeof current.etag==='string'&&current.etag.length>0);
+              console.log('Isolated synthetic target and ETag: PASS');
+              console.log('Requested management scope grant: PASS (role enforcement not proven)');
+              if(mode==='profile-update'){
+                stage='profile-update readiness';
+                requireCondition(Array.isArray(app.body.features)&&app.body.features.includes('PUSH_PROFILE_UPDATES'));
+                const original='Alice';
+                const temporary='AliceR3Test';
+                const externalId=assignment.body.externalId;
+                const eventFilter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and eventType eq "application.provision.user.push_profile"';
+                const seen=new Set();
+                async function waitPush(since,label){
+                  const deadline=Date.now()+60000;
+                  while(Date.now()<deadline){
+                    const result=await get('/api/v1/logs?'+new URLSearchParams({since,until:new Date().toISOString(),filter:eventFilter,limit:'100',sortOrder:'DESCENDING'}));
+                    requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
+                    const events=result.body.filter(e=>e.eventType==='application.provision.user.push_profile'&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId)&&Date.parse(e.published)>=Date.parse(since)&&typeof e.uuid==='string'&&!seen.has(e.uuid));
+                    if(events.some(e=>e.outcome?.result==='FAILURE'))throw new Error('provider push failure');
+                    const success=events.find(e=>e.outcome?.result==='SUCCESS');
+                    if(success){seen.add(success.uuid);console.log(label+' provider push: SUCCESS');return;}
+                    await new Promise(resolve=>setTimeout(resolve,3000));
+                  }
+                  throw new Error('provider push not observed');
+                }
+                let attempted=false;
+                try {
+                  stage='synthetic profile update';
+                  const started=new Date().toISOString();
+                  attempted=true;
+                  const changed=await api('POST',path,{profile:{firstName:temporary}},current.etag);
+                  requireCondition(changed.status===200&&changed.body?.id===uid&&changed.body.profile?.firstName===temporary);
+                  console.log('Synthetic profile update: HTTP 200');
+                  await waitPush(started,'Update');
+                  const after=await get('/api/v1/apps/'+appId+'/users/'+uid);
+                  requireCondition(after.status===200&&after.body?.externalId===externalId&&after.body.syncState==='SYNCHRONIZED');
+                  console.log('Assignment identifier preserved: PASS');
+                } finally {
+                  if(attempted){
+                    stage='restore synthetic profile';
+                    const latest=await get(path);
+                    requireCondition(latest.status===200&&latest.body?.id===uid&&latest.body.profile?.login==='alice@crmable.app');
+                    if(latest.body.profile.firstName===temporary){
+                      requireCondition(typeof latest.etag==='string'&&latest.etag.length>0);
+                      const started=new Date().toISOString();
+                      const restored=await api('POST',path,{profile:{firstName:original}},latest.etag);
+                      requireCondition(restored.status===200&&restored.body?.profile?.firstName===original);
+                      console.log('Synthetic profile restored: HTTP 200');
+                      await waitPush(started,'Restore');
+                    }else{
+                      requireCondition(latest.body.profile.firstName===original);
+                      console.log('Original profile still present');
+                    }
+                    const final=await get(path);
+                    requireCondition(final.status===200&&final.body?.profile?.firstName===original);
+                    console.log('Original firstName read-back: PASS');
+                  }
+                }
+                console.log('Profile lifecycle provider evidence: PASS');
+              }else console.log('Permission preflight: PASS (no mutations)');
+            }
+            console.log('Acceptance scenario: PASS ('+mode+')');
           } catch {
             console.log('Smoke failed at: '+stage);
             process.exitCode=1;
