@@ -95,7 +95,7 @@ test('group lifecycle refuses existing namespace before any write',async()=>{
 
 test('group lifecycle proves resumed membership convergence and deletes only its owned objects',async()=>{
   const name='Scimable Acceptance Push',renamed=name+' Renamed',marker='crmable-r3-00000000-0000-4000-8000-000000000000';
-  let source=null,mapping=null,downstream=null,sourceMembers=[];
+  let source=null,mapping=null,downstream=null,sourceMembers=[],deletePending=false;
   const calls=[];
   const copy=x=>structuredClone(x);
   const response=(status,body)=>({status,body:copy(body),hasNext:false});
@@ -116,7 +116,7 @@ test('group lifecycle proves resumed membership convergence and deletes only its
     if(p==='/api/v1/groups/00gTest/users/00uAlice'){sourceMembers=method==='PUT'?[{id:'00uAlice'}]:[];sync();return response(204,null);}
     if(method==='PUT'&&p==='/api/v1/groups/00gTest'){source.profile=payload.profile;sync();return response(200,source);}
     if(method==='PATCH'&&p.endsWith('/mappings/map1')){mapping.status=payload.status;sync();return response(200,mapping);}
-    if(method==='DELETE'&&p.endsWith('/mappings/map1')){assert.equal(url.searchParams.get('deleteTargetGroup'),'true');assert.equal(mapping.status,'INACTIVE');mapping=null;downstream=null;return response(204,null);}
+    if(method==='DELETE'&&p.endsWith('/mappings/map1')){assert.equal(url.searchParams.get('deleteTargetGroup'),'true');assert.equal(mapping.status,'INACTIVE');deletePending=true;return response(202,null);}
     if(method==='DELETE'&&p==='/api/v1/groups/00gTest'){assert.equal(mapping,null);source=null;return response(204,null);}
     assert.fail('unexpected operation '+method+' '+path);
   };
@@ -127,7 +127,7 @@ test('group lifecycle proves resumed membership convergence and deletes only its
     const rows=downstream&&url.searchParams.get('filter')==='displayName eq '+JSON.stringify(downstream.displayName)?[downstream]:[];
     return response(200,{schemas:['urn:ietf:params:scim:api:messages:2.0:ListResponse'],Resources:rows,totalResults:rows.length});
   };
-  await exerciseGroupLifecycle({api,scimGet,uid:'00uAlice',scimId:'scimAlice',appId:'0oaApp',assignmentGroupId:'00gAssignment',marker,attempts:2,pause:async()=>{}});
+  await exerciseGroupLifecycle({api,scimGet,uid:'00uAlice',scimId:'scimAlice',appId:'0oaApp',assignmentGroupId:'00gAssignment',marker,attempts:2,pause:async()=>{if(deletePending){mapping=null;downstream=null;deletePending=false;}}});
   assert.equal(source,null);assert.equal(mapping,null);assert.equal(downstream,null);
   assert.equal(calls.filter(([m,p])=>m==='PUT'&&p.endsWith('/users/00uAlice')).length,2);
   assert.equal(calls.filter(([m,p])=>m==='DELETE'&&p.endsWith('/users/00uAlice')).length,2);
@@ -142,7 +142,7 @@ function recoveryFixture({change={},members=[],apps=[],mappings=[],downstream=[]
     const u=new URL(path,'https://example.test');
     if(method==='DELETE'){assert.equal(u.pathname,'/api/v1/groups/'+id);deletes.push(path);source=null;return {status:204};}
     assert.equal(method,'GET');
-    if(u.pathname==='/api/v1/groups')return {status:200,body:source&&u.searchParams.get('search')==='profile.name eq '+JSON.stringify(name)?[source]:[],hasNext};
+    if(u.pathname==='/api/v1/groups')return {status:200,body:source&&u.searchParams.get('search')==='profile.name eq '+JSON.stringify(source.profile.name)?[source]:[],hasNext};
     if(u.pathname.endsWith('/mappings'))return {status:200,body:mappings,hasNext:false};
     if(u.pathname.endsWith('/users'))return {status:200,body:members,hasNext:false};
     if(u.pathname.endsWith('/apps'))return {status:200,body:apps,hasNext:false};
@@ -198,5 +198,21 @@ test('run seven recovery remains restricted to the recorded orphan and synthetic
   }
   for(const config of [{change,members:[{id:'00uOther'}]},{change,mappings:[{sourceGroupId:'00gOrphan'}]},{change,downstream:[{id:'target'}]},{change:{created:'2026-12-13T20:38:23Z'}}]){
     const fixture=recoveryFixture(config);await assert.rejects(fixture.run());assert.equal(fixture.deletes.length,0);
+  }
+});
+
+test('preflight counts renamed groups and their mappings',()=>{
+  const group={id:'00gRenamed',type:'OKTA_GROUP',profile:{name:'Scimable Acceptance Push Renamed'}};
+  const actual=groupReadiness({features:['GROUP_PUSH'],assignedGroups:[group],mappings:[{sourceGroupId:group.id}],sourceGroups:[group],downstreamGroups:[{displayName:group.profile.name}],assignmentGroupId:'00gAssignment'});
+  assert.equal(actual.dedicatedSourceCount,1);
+  assert.equal(actual.dedicatedMappingCount,1);
+  assert.equal(actual.dedicatedDownstreamCount,1);
+  assert.equal(actual.dedicatedSourceNotAssigned,false);
+});
+test('run eight recovery only accepts a recorded empty renamed orphan',async()=>{
+  const change={created:'2026-12-13T22:01:34Z',profile:{name:'Scimable Acceptance Push Renamed',description:'crmable-r3-00000000-0000-4000-8000-000000000000'}};
+  const fixture=recoveryFixture({change});await fixture.run();assert.equal(fixture.deletes.length,1);
+  for(const config of [{change,members:[{id:'00uAlice'}]},{change,mappings:[{sourceGroupId:'00gOrphan'}]},{change:{...change,created:'2026-12-13T22:00:00Z'}}]){
+    const bad=recoveryFixture(config);await assert.rejects(bad.run());assert.equal(bad.deletes.length,0);
   }
 });

@@ -48,15 +48,15 @@ export async function readBackUser({token,id,active,givenName,familyName,email,u
 
 // Read-only group inventory for the isolated acceptance app. No identifiers or names are logged.
 export function groupReadiness({features,assignedGroups,mappings,sourceGroups,downstreamGroups,assignmentGroupId}) {
-  const source=sourceGroups.filter(g=>g?.profile?.name==='Scimable Acceptance Push'&&g.type==='OKTA_GROUP');
-  const sourceId=source.length===1?source[0].id:null;
-  const linked=sourceId?mappings.filter(m=>m.sourceGroupId===sourceId):[];
-  const downstream=downstreamGroups.filter(g=>g?.displayName==='Scimable Acceptance Push');
+  const source=sourceGroups.filter(g=>groupNames.includes(g?.profile?.name)&&g.type==='OKTA_GROUP');
+  const sourceIds=new Set(source.map(g=>g.id));
+  const linked=mappings.filter(m=>sourceIds.has(m.sourceGroupId));
+  const downstream=downstreamGroups.filter(g=>groupNames.includes(g?.displayName));
   return {
     groupPushEnabled:features.includes('GROUP_PUSH'),
     assignmentGroupNotPushed:!mappings.some(m=>m.sourceGroupId===assignmentGroupId),
     dedicatedSourceCount:source.length,
-    dedicatedSourceNotAssigned:!sourceId||!assignedGroups.some(g=>g.id===sourceId),
+    dedicatedSourceNotAssigned:!assignedGroups.some(g=>sourceIds.has(g.id)),
     dedicatedMappingCount:linked.length,
     dedicatedDownstreamCount:downstream.length
   };
@@ -82,7 +82,6 @@ export async function recoverOrphanGroup({api,scimGet,appId,assignmentGroupId,ui
   check(/^0oa[A-Za-z0-9]+$/.test(appId)&&/^00g[A-Za-z0-9]+$/.test(assignmentGroupId),'invalid lab identifiers');
   const get=path=>api('GET',path);
   const maps='/api/v1/apps/'+appId+'/group-push/mappings';
-  const name=groupNames[0];
   async function list(path){
     const r=await get(path);
     check(r.status===200&&Array.isArray(r.body)&&!r.hasNext,'incomplete recovery inventory');
@@ -98,31 +97,32 @@ export async function recoverOrphanGroup({api,scimGet,appId,assignmentGroupId,ui
       check(r.status===200&&Array.isArray(r.body?.schemas)&&r.body.schemas.includes(listSchema)&&
         Array.isArray(r.body.Resources)&&r.body.totalResults===0&&r.body.Resources.length===0,'downstream recovery namespace not empty');
     }
-    check((await sources(groupNames[1])).length===0,'renamed source exists');
   }
+  const allSources=async()=> (await sources(groupNames[0])).concat(await sources(groupNames[1]));
   await noTargets();
-  const rows=await sources(name);
+  const rows=await allSources();
   check(rows.length<=1,'ambiguous recovery source');
   if(!rows.length){log('Group recovery: PASS (already clean)');return;}
-  const candidate=rows[0],gid=candidate.id,path='/api/v1/groups/'+gid;
+  const candidate=rows[0],gid=candidate.id,path='/api/v1/groups/'+gid,name=candidate.profile.name;
   // Restrict recovery to the recorded incidents, never a general namespace sweep.
-  const windows=[['2026-12-13T16:20:54Z','2026-12-13T16:20:57Z'],['2026-12-13T17:23:58Z','2026-12-13T17:24:01Z'],['2026-12-13T17:45:25Z','2026-12-13T17:45:28Z'],['2026-12-13T20:38:19Z','2026-12-13T20:38:22Z']];
+  const windows=[['2026-12-13T16:20:54Z','2026-12-13T16:20:57Z'],['2026-12-13T17:23:58Z','2026-12-13T17:24:01Z'],['2026-12-13T17:45:25Z','2026-12-13T17:45:28Z'],['2026-12-13T20:38:19Z','2026-12-13T20:38:22Z'],['2026-12-13T22:01:33Z','2026-12-13T22:01:36Z']];
   const incident=g=>windows.findIndex(([from,to])=>Date.parse(g.created)>=Date.parse(from)&&Date.parse(g.created)<=Date.parse(to));
   const owned=g=>g?.id===gid&&/^00g[A-Za-z0-9]+$/.test(gid)&&gid!==assignmentGroupId&&
     g.type==='OKTA_GROUP'&&g.profile?.name===name&&
     /^crmable-r3-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(g.profile?.description||'')&&
-    incident(g)>=0;
+    incident(g)>=0&&(name===groupNames[0]||incident(g)===4);
   check(owned(candidate),'recovery source not owned by recorded run');
   const verify=async()=>{
     const r=await get(path);
     check(r.status===200&&owned(r.body)&&r.body.profile.description===candidate.profile.description,'recovery ownership changed');
     check(incident(r.body)===incident(candidate),'recovery incident changed');
     const members=await list(path+'/users?limit=2');
-    check(members.length===0||(incident(candidate)>0&&/^00u[A-Za-z0-9]+$/.test(uid||'')&&members.length===1&&members[0].id===uid),'recovery source has unrelated members');
+    check(members.length===0||(incident(candidate)>0&&incident(candidate)<4&&/^00u[A-Za-z0-9]+$/.test(uid||'')&&members.length===1&&members[0].id===uid),'recovery source has unrelated members');
     check((await list(path+'/apps?limit=2')).length===0,'recovery source has app assignments');
     const all=await list(maps+'?limit=100');
     check(!all.some(m=>m.sourceGroupId===gid||m.sourceGroupId===assignmentGroupId),'recovery source or assignment group mapped');
     check((await list(maps+'?'+new URLSearchParams({sourceGroupId:gid,limit:'100'}))).length===0,'recovery source has push mapping');
+    check((await allSources()).length===1,'ambiguous recovery source');
     await noTargets();
   };
   await verify();
@@ -132,7 +132,7 @@ export async function recoverOrphanGroup({api,scimGet,appId,assignmentGroupId,ui
   for(let i=0;i<attempts;i++){
     const r=await get(path);
     check([200,404].includes(r.status),'recovery readback rejected');
-    if(r.status===404&&(await sources(name)).length===0){
+    if(r.status===404&&(await allSources()).length===0){
       await noTargets();
       log('Group recovery deletion and clean namespace: PASS');return;
     }
@@ -204,7 +204,7 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
   check(!allMappings.some(m=>m.sourceGroupId===assignmentGroupId),'assignment group is pushed');
   for(const n of groupNames)check((await sourceList(n)).length===0&&(await downstreamList(n)).length===0,'test namespace not empty');
   log('Group lifecycle clean namespace: PASS');
-  let primary,cleanup;
+  let primary,cleanup,cleanupStage='source ownership';
   try{
     const created=await api('POST','/api/v1/groups',profile(name));
     check(created.status===200&&/^00g[A-Za-z0-9]+$/.test(created.body?.id)&&created.body.type==='OKTA_GROUP'&&
@@ -255,6 +255,7 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
       try{
         await ownSource();
         if(mappingAttempted){
+          cleanupStage='mapping ownership';
           const rows=await mappingList();
           if(mid)check(rows.length===1&&rows[0].id===mid,'mapping missing or changed');
           if(rows.length){
@@ -262,29 +263,45 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
             const m=await ownMapping();
             // Only delete target if independently bound to this run's created group.
             check(did&&validId(did)&&targetId&&m.targetGroupId===targetId,'downstream ownership unconfirmed; manual cleanup required');
+            cleanupStage='mapping pause';
             if(m.status==='ACTIVE'){
               check((await api('PATCH',maps+'/'+mid,{status:'INACTIVE'})).status===200,'mapping pause rejected');
             }
             await until(async()=>['INACTIVE','ERROR'].includes((await ownMapping()).status),'mapping not deletable');
+            cleanupStage='downstream ownership';
             const candidates=(await downstreamList(name)).concat(await downstreamList(renamed));
             check(candidates.length===1&&candidates[0].id===did,'downstream deletion ownership unproven');
-            check((await api('DELETE',maps+'/'+mid+'?deleteTargetGroup=true')).status===204,'mapping deletion rejected');
+            cleanupStage='mapping delete';
+            const deleted=await api('DELETE',maps+'/'+mid+'?deleteTargetGroup=true');
+            log('Group cleanup mapping DELETE: HTTP '+deleted.status);
+            // A successful asynchronous response is not proof of deletion.
+            check([200,202,204].includes(deleted.status),'mapping deletion rejected');
+            cleanupStage='mapping and downstream readback';
             await until(async()=>{
               const detail=await scimGet('/Groups/'+encodeURIComponent(did));
               check([200,404].includes(detail.status),'SCIM deletion check rejected');
-              return detail.status===404&&(await downstreamList(name)).length===0&&(await downstreamList(renamed)).length===0;
+              const remaining=await mappingList();
+              check(remaining.every(m=>m.id===mid),'mapping identity changed');
+              const mapping=await get(maps+'/'+mid);
+              check([200,404].includes(mapping.status),'mapping deletion read rejected');
+              if(mapping.status===200)check(mapping.body?.id===mid&&mapping.body.sourceGroupId===gid&&mapping.body.targetGroupId===targetId,'mapping identity changed');
+              return mapping.status===404&&remaining.length===0&&detail.status===404&&(await downstreamList(name)).length===0&&(await downstreamList(renamed)).length===0;
             },'downstream deletion not observed');
             log('Group mapping and downstream deletion: PASS');
           }else{
             throw new Error('ambiguous mapping creation; manual cleanup required');
           }
         }
+        cleanupStage='source deletion ownership';
         await ownSource();
         check((await mappingList()).length===0,'source still mapped');
+        check((await oktaList(sourcePath(gid)+'/users?limit=2')).every(u=>u.id===uid),'source has unrelated members');
+        cleanupStage='source delete';
         check((await api('DELETE',sourcePath(gid))).status===204,'source deletion rejected');
-        await until(async()=>{const r=await get(sourcePath(gid));check([200,404].includes(r.status),'source deletion read rejected');return r.status===404;},'source deletion unconfirmed');
+        cleanupStage='source deletion readback';
+        await until(async()=>{const r=await get(sourcePath(gid));check([200,404].includes(r.status),'source deletion read rejected');return r.status===404&&(await sourceList(name)).length===0&&(await sourceList(renamed)).length===0;},'source deletion unconfirmed');
         log('Group source cleanup: PASS');
-      }catch(e){cleanup=e;log('Group cleanup blocked; inspect dedicated synthetic group in Okta');}
+      }catch(e){cleanup=e;log('Group cleanup blocked at: '+cleanupStage);}
     }
   }
   if(primary||cleanup)throw new Error((primary?'Group lifecycle failed':'Group lifecycle completed')+(cleanup?'; cleanup blocked':''));
@@ -503,25 +520,31 @@ export async function run() {
         stage='group push inventory';
         const assigned=await get('/api/v1/apps/'+appId+'/groups?limit=100');
         const mappings=await get('/api/v1/apps/'+appId+'/group-push/mappings?limit=100');
-        const sources=await get('/api/v1/groups?'+new URLSearchParams({search:'profile.name eq "Scimable Acceptance Push"',limit:'100'}));
-        for(const [label,result] of [['App assigned groups',assigned],['Group push mappings',mappings],['Dedicated source lookup',sources]]){
+        const sourceGroups=[],downstreamGroups=[];
+        for(const [label,result] of [['App assigned groups',assigned],['Group push mappings',mappings]]){
           console.log(label+': HTTP '+result.status);
           requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
         }
-        stage='independent SCIM group inventory';
-        const query=new URLSearchParams({filter:'displayName eq "Scimable Acceptance Push"',startIndex:'1',count:'100'});
-        const response=await fetch('https://scim.crmable.app/scim/v2/Groups?'+query,{
-          method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),
-          headers:{Accept:'application/scim+json',Authorization:'Bearer '+readbackToken}
-        });
-        console.log('SCIM group inventory: HTTP '+response.status);
-        requireCondition(response.status===200);
-        const list=await readJson(response);
-        requireCondition(Array.isArray(list?.schemas)&&list.schemas.includes('urn:ietf:params:scim:api:messages:2.0:ListResponse')&&
-          Array.isArray(list.Resources)&&list.totalResults===list.Resources.length&&
-          list.Resources.every(g=>g?.displayName==='Scimable Acceptance Push'&&Array.isArray(g.schemas)&&g.schemas.includes('urn:ietf:params:scim:schemas:core:2.0:Group')));
+        for(const n of groupNames){
+          const sources=await get('/api/v1/groups?'+new URLSearchParams({search:'profile.name eq '+JSON.stringify(n),limit:'100'}));
+          requireCondition(sources.status===200&&Array.isArray(sources.body)&&!sources.hasNext&&sources.body.every(g=>g?.profile?.name===n&&g.type==='OKTA_GROUP'));
+          sourceGroups.push(...sources.body);
+          stage='independent SCIM group inventory';
+          const query=new URLSearchParams({filter:'displayName eq '+JSON.stringify(n),startIndex:'1',count:'100'});
+          const response=await fetch('https://scim.crmable.app/scim/v2/Groups?'+query,{
+            method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),
+            headers:{Accept:'application/scim+json',Authorization:'Bearer '+readbackToken}
+          });
+          console.log('SCIM group inventory: HTTP '+response.status);
+          requireCondition(response.status===200);
+          const list=await readJson(response);
+          requireCondition(Array.isArray(list?.schemas)&&list.schemas.includes(listSchema)&&
+            Array.isArray(list.Resources)&&list.totalResults===list.Resources.length&&
+            list.Resources.every(g=>g?.displayName===n&&Array.isArray(g.schemas)&&g.schemas.includes(groupSchema)));
+          downstreamGroups.push(...list.Resources);
+        }
         const readiness=groupReadiness({features:Array.isArray(app.body.features)?app.body.features:[],
-          assignedGroups:assigned.body,mappings:mappings.body,sourceGroups:sources.body,downstreamGroups:list.Resources,assignmentGroupId:matches[0].id});
+          assignedGroups:assigned.body,mappings:mappings.body,sourceGroups,downstreamGroups,assignmentGroupId:matches[0].id});
         for(const [label,value] of Object.entries(readiness))console.log('Group readiness '+label+': '+value);
         requireCondition(readiness.groupPushEnabled&&readiness.assignmentGroupNotPushed&&readiness.dedicatedSourceNotAssigned&&
           readiness.dedicatedSourceCount<=1&&readiness.dedicatedMappingCount<=1&&readiness.dedicatedDownstreamCount<=1);
