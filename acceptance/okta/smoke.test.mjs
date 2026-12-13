@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser, groupReadiness, exactGroup, exerciseGroupLifecycle } from './smoke.mjs';
+import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser, groupReadiness, exactGroup, exerciseGroupLifecycle, recoverOrphanGroup } from './smoke.mjs';
 
 test('snapshot preserves bounded scalar attributes and omits nulls',()=>{
   assert.deepEqual(boundedRestoreProfile({givenName:'Alice',active:true,count:0,department:null}),{givenName:'Alice',active:true,count:0});
@@ -132,4 +132,39 @@ test('group lifecycle proves resumed membership convergence and deletes only its
   assert.equal(calls.filter(([m,p])=>m==='PUT'&&p.endsWith('/users/00uAlice')).length,2);
   assert.equal(calls.filter(([m,p])=>m==='DELETE'&&p.endsWith('/users/00uAlice')).length,2);
   assert.ok(calls.every(([,p])=>!p.includes('00gAssignment')));
+});
+
+function recoveryFixture({change={},members=[],apps=[],mappings=[],downstream=[],hasNext=false,absent=false}={}){
+  const name='Scimable Acceptance Push',id='00gOrphan';
+  let source=absent?null:{id,type:'OKTA_GROUP',created:'2026-12-13T16:20:55.000Z',profile:{name,description:'crmable-r3-00000000-0000-4000-8000-000000000000'},...change};
+  const deletes=[];
+  const api=async(method,path)=>{
+    const u=new URL(path,'https://example.test');
+    if(method==='DELETE'){assert.equal(u.pathname,'/api/v1/groups/'+id);deletes.push(path);source=null;return {status:204};}
+    assert.equal(method,'GET');
+    if(u.pathname==='/api/v1/groups')return {status:200,body:source&&u.searchParams.get('search')==='profile.name eq '+JSON.stringify(name)?[source]:[],hasNext};
+    if(u.pathname.endsWith('/mappings'))return {status:200,body:mappings,hasNext:false};
+    if(u.pathname.endsWith('/users'))return {status:200,body:members,hasNext:false};
+    if(u.pathname.endsWith('/apps'))return {status:200,body:apps,hasNext:false};
+    if(u.pathname==='/api/v1/groups/'+id)return source?{status:200,body:source}:{status:404};
+    assert.fail('unexpected recovery call '+path);
+  };
+  const scimGet=async()=>({status:200,body:{schemas:['urn:ietf:params:scim:api:messages:2.0:ListResponse'],Resources:downstream,totalResults:downstream.length}});
+  return {deletes,run:()=>recoverOrphanGroup({api,scimGet,appId:'0oaApp',assignmentGroupId:'00gAssignment',attempts:2,pause:async()=>{}})};
+}
+test('recovery deletes only the recorded empty orphan and verifies absence',async()=>{
+  const fixture=recoveryFixture();await fixture.run();assert.equal(fixture.deletes.length,1);
+  await fixture.run();assert.equal(fixture.deletes.length,1);
+});
+test('recovery fails closed for foreign, nonempty, mapped or ambiguous state',async()=>{
+  for(const config of [
+    {change:{created:'2026-12-13T16:00:00Z'}},
+    {change:{profile:{name:'Scimable Acceptance Push',description:'manual'}}},
+    {change:{id:'00gAssignment'}},{change:{type:'APP_GROUP'}},
+    {members:[{id:'00uAlice'}]},{apps:[{id:'0oaApp'}]},
+    {mappings:[{sourceGroupId:'00gOrphan'}]},
+    {downstream:[{id:'target'}]},{hasNext:true}
+  ]){
+    const fixture=recoveryFixture(config);await assert.rejects(fixture.run());assert.deepEqual(fixture.deletes,[]);
+  }
 });
