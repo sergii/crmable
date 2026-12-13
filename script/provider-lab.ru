@@ -52,6 +52,8 @@ run lambda { |env|
     :create
   elsif env["REQUEST_METHOD"] == "PUT" && %r{\A/scim/v2/Users/[A-Za-z0-9_.~-]+\z}.match?(path)
     :replace
+  elsif env["REQUEST_METHOD"] == "PATCH" && %r{\A/scim/v2/Groups/[A-Za-z0-9_.~-]+\z}.match?(path)
+    :group_patch
   end
   capture = if render && ENV["CRMABLE_SCIM_DIAGNOSTICS"] == "1" && diagnostic_operation && env["rack.input"]
     ScimLabDiagnostics::Input.new(env["rack.input"])
