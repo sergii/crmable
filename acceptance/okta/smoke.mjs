@@ -105,8 +105,8 @@ export async function recoverOrphanGroup({api,scimGet,appId,assignmentGroupId,ui
   check(rows.length<=1,'ambiguous recovery source');
   if(!rows.length){log('Group recovery: PASS (already clean)');return;}
   const candidate=rows[0],gid=candidate.id,path='/api/v1/groups/'+gid;
-  // Restrict recovery to the two recorded incidents, never a general namespace sweep.
-  const windows=[['2026-12-13T16:20:54Z','2026-12-13T16:20:57Z'],['2026-12-13T17:23:58Z','2026-12-13T17:24:01Z']];
+  // Restrict recovery to the recorded incidents, never a general namespace sweep.
+  const windows=[['2026-12-13T16:20:54Z','2026-12-13T16:20:57Z'],['2026-12-13T17:23:58Z','2026-12-13T17:24:01Z'],['2026-12-13T17:45:25Z','2026-12-13T17:45:28Z']];
   const incident=g=>windows.findIndex(([from,to])=>Date.parse(g.created)>=Date.parse(from)&&Date.parse(g.created)<=Date.parse(to));
   const owned=g=>g?.id===gid&&/^00g[A-Za-z0-9]+$/.test(gid)&&gid!==assignmentGroupId&&
     g.type==='OKTA_GROUP'&&g.profile?.name===name&&
@@ -118,7 +118,7 @@ export async function recoverOrphanGroup({api,scimGet,appId,assignmentGroupId,ui
     check(r.status===200&&owned(r.body)&&r.body.profile.description===candidate.profile.description,'recovery ownership changed');
     check(incident(r.body)===incident(candidate),'recovery incident changed');
     const members=await list(path+'/users?limit=2');
-    check(members.length===0||(incident(candidate)===1&&/^00u[A-Za-z0-9]+$/.test(uid||'')&&members.length===1&&members[0].id===uid),'recovery source has unrelated members');
+    check(members.length===0||(incident(candidate)>0&&/^00u[A-Za-z0-9]+$/.test(uid||'')&&members.length===1&&members[0].id===uid),'recovery source has unrelated members');
     check((await list(path+'/apps?limit=2')).length===0,'recovery source has app assignments');
     const all=await list(maps+'?limit=100');
     check(!all.some(m=>m.sourceGroupId===gid||m.sourceGroupId===assignmentGroupId),'recovery source or assignment group mapped');
