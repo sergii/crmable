@@ -9,7 +9,7 @@ on:
         description: 'Read-only baseline, permission preflight, reversible profile or app lifecycle test'
         type: choice
         default: read-only
-        options: [read-only, preflight, profile-update, app-lifecycle]
+        options: [read-only, preflight, profile-update, app-lifecycle-preflight, app-lifecycle]
 permissions: {}
 concurrency:
   group: okta-acceptance
@@ -32,7 +32,7 @@ jobs:
         run: |
           node --input-type=module <<'REQUEST'
           import { appendFileSync } from 'node:fs';
-          const allowed = ['read-only','preflight','profile-update','app-lifecycle'];
+          const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle'];
           let mode;
           if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
             mode = process.env.MANUAL_MODE;
@@ -79,7 +79,7 @@ jobs:
           const tokenUrl = origin + '/oauth2/v1/token';
           const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
           const mode = process.env.ACCEPTANCE_MODE;
-          if (!['read-only','preflight','profile-update','app-lifecycle'].includes(mode)) throw new Error('Invalid mode');
+          if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle'].includes(mode)) throw new Error('Invalid mode');
           if (['profile-update','app-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
           if (mode === 'profile-update' || mode === 'preflight') scopes.push('okta.users.manage');
           if (mode === 'preflight' || mode === 'app-lifecycle') scopes.push('okta.apps.manage');
@@ -296,19 +296,25 @@ jobs:
                   }
                 }
                 console.log('Profile lifecycle provider evidence: PASS');
-              }else if(mode==='app-lifecycle'){
+              }else if(['app-lifecycle','app-lifecycle-preflight'].includes(mode)){
                 // Exercise app-local deprovisioning, not org user deactivation.
                 stage='app lifecycle readiness';
                 const original=assignment.body;
-                requireCondition(original.id===uid&&original.scope==='USER'&&current.body.status!=='DEPROVISIONED'&&!current.body.transitioningToStatus);
-                requireCondition(Array.isArray(app.body.features)&&['PUSH_NEW_USERS','PUSH_USER_DEACTIVATION'].every(feature=>app.body.features.includes(feature)));
-                requireCondition(!app.body.features.some(feature=>/GRANULAR|DELETE_USER|USER_DELETION/i.test(feature)));
+                const features=Array.isArray(app.body.features)?app.body.features:[];
+                const readiness={
+                  directAssignment: original.id===uid&&original.scope==='USER',
+                  stableOrgUser: current.body.status!=='DEPROVISIONED'&&!current.body.transitioningToStatus,
+                  createEnabled: features.includes('PUSH_NEW_USERS'),
+                  deactivateEnabled: features.includes('PUSH_USER_DEACTIVATION'),
+                  reactivateFeatureAdvertised: features.includes('REACTIVATE_USERS'),
+                  noDestructiveFeature: !features.some(feature=>/GRANULAR|DELETE_USER|USER_DELETION/i.test(feature))
+                };
                 const login='alice@crmable.app';
-                requireCondition(original.credentials?.userName===login);
-                requireCondition(!original.credentials?.password?.value);
-                requireCondition(!app.body.features.some(feature=>/PASSWORD/.test(feature)&&feature!=='PUSH_NEW_USERS_WITHOUT_PASSWORD'));
+                readiness.expectedUsername=original.credentials?.userName===login;
+                readiness.noPasswordValue=!original.credentials?.password?.value;
+                readiness.noPasswordFeature=!features.some(feature=>/PASSWORD/.test(feature)&&feature!=='PUSH_NEW_USERS_WITHOUT_PASSWORD');
                 const snapshot=original.profile;
-                requireCondition(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot));
+                readiness.profileObject=Boolean(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot));
                 // Do not remove assignments with non-mapped/custom non-null profile values.
                 const u=current.body.profile;
                 const mapped={
@@ -316,7 +322,13 @@ jobs:
                   lastName:u.lastName,familyName:u.lastName,displayName:u.displayName||[u.firstName,u.lastName].filter(Boolean).join(' '),
                   locale:u.locale||'en_US'
                 };
-                requireCondition(Object.entries(snapshot).every(([k,v])=>v===null||(Object.hasOwn(mapped,k)&&typeof v==='string'&&v===mapped[k])));
+                readiness.mappedProfileOnly=readiness.profileObject&&Object.entries(snapshot).every(([k,v])=>v===null||(Object.hasOwn(mapped,k)&&typeof v==='string'&&v===mapped[k]));
+                for(const [check,ok] of Object.entries(readiness))console.log('Lifecycle readiness '+check+': '+(ok?'PASS':'FAIL'));
+                const ready=Object.entries(readiness).every(([check,ok])=>check==='reactivateFeatureAdvertised'||ok);
+                requireCondition(ready);
+                if(mode==='app-lifecycle-preflight'){
+                  console.log('Lifecycle preflight: PASS (no mutations)');
+                }else{
                 const appPath='/api/v1/apps/'+appId+'/users';
                 const assignedPath=appPath+'/'+uid;
                 const originalId=original.externalId;
@@ -395,6 +407,7 @@ jobs:
                   }
                 }
                 console.log('App lifecycle provider evidence: PASS');
+                }
               }else console.log('Permission preflight: PASS (no mutations)');
             }
             console.log('Acceptance scenario: PASS ('+mode+')');
