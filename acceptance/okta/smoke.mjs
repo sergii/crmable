@@ -308,18 +308,126 @@ export async function exerciseGroupLifecycle({api,scimGet,uid,scimId,appId,assig
   check(gid&&mid&&did,'incomplete lifecycle');
 }
 
+
+const securityUserSchema='urn:ietf:params:scim:schemas:core:2.0:User';
+const securityPatchSchema='urn:ietf:params:scim:api:messages:2.0:PatchOp';
+const securityErrorSchema='urn:ietf:params:scim:api:messages:2.0:Error';
+const validToken=t=>typeof t==='string'&&/^[A-Za-z0-9_-]{43,128}$/.test(t);
+
+// Direct SCIM acceptance, separate from IdP lifecycle. Only fresh synthetic resources.
+export async function exerciseSecurity({token,secondToken,marker,fetcher=fetch,log=()=>{}}){
+  check(validToken(token)&&(!secondToken||(validToken(secondToken)&&secondToken!==token)),'invalid security credentials');
+  check(/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(marker),'invalid security marker');
+  const userName='r3-security-'+marker+'@example.test',displayName='r3-security-'+marker;
+  const owned=[];
+  let phase='authentication';
+  const request=async(method,path,credential,data)=>{
+    const result=await fetcher('https://scim.crmable.app/scim/v2'+path,{method,redirect:'error',signal:AbortSignal.timeout(15000),
+      headers:{Accept:'application/scim+json',...(credential?{Authorization:'Bearer '+credential}:{}),...(data?{'Content-Type':'application/scim+json'}:{})},...(data?{body:JSON.stringify(data)}:{})});
+    let body;try{body=await result.json();}catch{body=null;}
+    return {status:result.status,body};
+  };
+  const expect=(r,status)=>{check(r.status===status,'unexpected security status');return r.body;};
+  const denial=(r,status)=>{
+    const body=expect(r,status);
+    check(body?.schemas?.includes(securityErrorSchema)&&String(body.status)===String(status),'invalid SCIM error');
+  };
+  const pathFor=(kind,id)=>'/'+kind+'/'+encodeURIComponent(id);
+  const list=async(kind,credential)=>{
+    const name=kind==='Users'?userName:displayName,key=kind==='Users'?'userName':'displayName';
+    const body=expect(await request('GET','/'+kind+'?'+new URLSearchParams({filter:key+' eq '+JSON.stringify(name),startIndex:'1',count:'2'}),credential),200);
+    check(body?.schemas?.includes(listSchema)&&Array.isArray(body.Resources)&&body.totalResults===body.Resources.length&&body.Resources.every(row=>validId(row.id)&&row[key]===name),'incomplete security list');
+    return body.Resources;
+  };
+  const matches=(kind,row,id)=>kind==='Users'?row?.id===id&&row.userName===userName&&row.schemas?.includes(securityUserSchema)&&row.active===true:
+    exactGroup(row,{id,name:displayName,memberIds:[]});
+  const create=async(kind,credential)=>{
+    check((await list(kind,credential)).length===0,'security namespace not empty');
+    const data=kind==='Users'?{schemas:[securityUserSchema],userName,active:true}:{schemas:[groupSchema],displayName};
+    const row=expect(await request('POST','/'+kind,credential,data),201);
+    check(validId(row?.id)&&matches(kind,row,row.id),'security create not confirmed');
+    const record={kind,id:row.id,credential};
+    owned.push(record);
+    return record;
+  };
+  const read=async(record)=>{
+    const body=expect(await request('GET',pathFor(record.kind,record.id),record.credential),200);
+    check(matches(record.kind,body,record.id),'security owned resource changed');
+    const rows=await list(record.kind,record.credential);
+    check(rows.length===1&&matches(record.kind,rows[0],record.id),'security uniqueness changed');
+  };
+  const patch=(record,credential,operations)=>request('PATCH',pathFor(record.kind,record.id),credential,{schemas:[securityPatchSchema],Operations:operations});
+  let primary=false,cleanup=false;
+  try{
+    expect(await request('GET','/ServiceProviderConfig',token),200);
+    denial(await request('GET','/Users',undefined),401);
+    let invalid=randomUUID()+randomUUID();while(invalid===token||invalid===secondToken)invalid=randomUUID()+randomUUID();
+    denial(await request('GET','/Users',invalid),401);
+    denial(await request('GET','/Groups',invalid),401);
+    log('Security missing and unknown bearer: PASS');
+    if(secondToken)expect(await request('GET','/ServiceProviderConfig',secondToken),200);
+    phase='synthetic resources';
+    const user=await create('Users',token),group=await create('Groups',token);
+    await read(user);await read(group);
+    phase='atomic rollback';
+    const missing=randomUUID();
+    denial(await patch(group,token,[{op:'add',path:'members',value:[{value:user.id}]},{op:'add',path:'members',value:[{value:missing}]}]),400);
+    await read(group);await read(user);
+    log('Security group PATCH rollback: PASS');
+    if(secondToken){
+      phase='cross-directory isolation';
+      check((await list('Users',secondToken)).length===0&&(await list('Groups',secondToken)).length===0,'foreign scope leaked list');
+      const foreignUser=await create('Users',secondToken),foreignGroup=await create('Groups',secondToken);
+      check(user.id!==foreignUser.id&&group.id!==foreignGroup.id,'directory identifiers collided');
+      for(const record of [user,group,foreignUser,foreignGroup]){
+        const other=record.credential===token?secondToken:token;
+        denial(await request('GET',pathFor(record.kind,record.id),other),404);
+        denial(await patch(record,other,[{op:'replace',path:record.kind==='Users'?'active':'displayName',value:record.kind==='Users'?false:displayName+'-denied'}]),404);
+        denial(await request('DELETE',pathFor(record.kind,record.id),other),404);
+        await read(record);
+      }
+      denial(await patch(group,token,[{op:'add',path:'members',value:[{value:foreignUser.id}]}]),400);
+      denial(await patch(foreignGroup,secondToken,[{op:'add',path:'members',value:[{value:user.id}]}]),400);
+      await read(group);await read(foreignGroup);
+      log('Security cross-directory list, GET, PATCH, DELETE and membership: PASS');
+    }else log('Security cross-directory live: BLOCKED (second SCIM bearer unavailable)');
+  }catch{primary=true;log('Security failed at: '+phase);}
+  finally{
+    for(const record of owned.reverse()){
+      try{
+        // Exact freshly created ID and label; do not sweep or delete unknown objects.
+        const path=pathFor(record.kind,record.id);
+        const response=await request('GET',path,record.credential);
+        if(response.status===200){
+          const key=record.kind==='Users'?'userName':'displayName';
+          check(response.body?.id===record.id&&response.body[key]===(record.kind==='Users'?userName:displayName),'cleanup ownership unproven');
+          expect(await request('DELETE',path,record.credential),204);
+        }else denial(response,404);
+        denial(await request('GET',path,record.credential),404);
+        check((await list(record.kind,record.credential)).length===0,'cleanup list not empty');
+      }catch{cleanup=true;log('Security cleanup blocked: '+record.kind);}
+    }
+  }
+  if(primary||cleanup)throw new Error('Security scenario failed');
+  log('Security synthetic resource cleanup: PASS');
+  log('Security credential revocation: NOT RUN (requires isolated rotation)');
+  return {crossDirectory:secondToken?'passed':'blocked',revocation:'not-run'};
+}
+
 export async function run() {
   const origin = 'https://integrator-9459477.okta.com';
   const clientId = '0oa1ax1mky91ShGI9698';
   const tokenUrl = origin + '/oauth2/v1/token';
   const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
   const requestedMode = process.env.ACCEPTANCE_MODE;
-  if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery'].includes(requestedMode)) throw new Error('Invalid mode');
-  if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle','group-recovery'].includes(requestedMode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
-  const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery'].includes(requestedMode);
+  if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery','security-closeout'].includes(requestedMode)) throw new Error('Invalid mode');
+  if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle','group-recovery','security-closeout'].includes(requestedMode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+  const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery','security-closeout'].includes(requestedMode);
   const mode=requestedMode.replace(/-verified$/,'');
   const readbackToken=verifyDownstream?process.env.CRMABLE_OKTA_READBACK_TOKEN:undefined;
   delete process.env.CRMABLE_OKTA_READBACK_TOKEN;
+  const secondToken=mode==='security-closeout'?process.env.CRMABLE_ENTRA_READBACK_TOKEN:undefined;
+  delete process.env.CRMABLE_ENTRA_READBACK_TOKEN;
   if (mode === 'profile-update' || mode === 'preflight') scopes.push('okta.users.manage');
   if (mode === 'preflight' || mode === 'app-lifecycle') scopes.push('okta.apps.manage');
   if(mode==='group-lifecycle')scopes.push('okta.apps.manage','okta.groups.manage');
@@ -496,7 +604,12 @@ export async function run() {
         stage='independent baseline readback';
         await verifyUser(true,'Alice','baseline');
       }
-      if(mode==='group-recovery'){
+      if(mode==='security-closeout'){
+        stage='live security closeout';
+        await exerciseSecurity({token:readbackToken,secondToken,marker:randomUUID(),log:console.log});
+        stage='security final user baseline';
+        await verifyUser(true,'Alice','baseline');
+      }else if(mode==='group-recovery'){
         stage='group orphan recovery';
         requireCondition(app.body.features?.includes('GROUP_PUSH'));
         await recoverOrphanGroup({api,appId,assignmentGroupId:matches[0].id,uid,log:console.log,scimGet:async path=>{

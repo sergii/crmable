@@ -104,3 +104,7 @@ cancelled run may not retain complete evidence. Do not deploy customer data.
 Cloudflared Linux x64 2026.11.0 is pinned to its published SHA-256 from
 https://github.com/cloudflare/cloudflared/releases/tag/2026.11.0. No Cloudflare
 account or purchased VPS is required for the Quick Tunnel experiment.
+
+## Updated evidence: 2026-12-13 UTC
+
+The initial matrix above is historical. Okta live connection and user provisioning were established, independent readback passed (49115895254), profile update/restoration passed (49118251462), deactivation/reactivation with stable SCIM ID passed (49119331121), and full Group lifecycle plus cleanup passed (49172562667). Actual pinned revision: 86d8f6a20aee1a7c6c35205b3c9679ebe6623633. Existing-user first-match and application-session revocation are not established. Live security evidence is tracked separately in the security-closeout run. Microsoft Entra live provider acceptance is blocked by tenant registration, not a passed test. Reference Rails cross-directory and revoked-token checks remain separate evidence. Comparison against other gems follows Okta; no GA authorization.

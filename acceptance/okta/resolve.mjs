@@ -1,5 +1,5 @@
 import { appendFileSync } from 'node:fs';
-const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery'];
+const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified','group-preflight','group-lifecycle','group-recovery','security-closeout'];
 let mode;
 if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
   mode = process.env.MANUAL_MODE;
@@ -23,6 +23,6 @@ if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
   throw new Error('Unsupported event');
 }
 if (!allowed.includes(mode)) throw new Error('Unsupported scenario');
-if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle','group-recovery'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified','group-lifecycle','group-recovery','security-closeout'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
 appendFileSync(process.env.GITHUB_OUTPUT,'mode='+mode+'\n');
 console.log('Resolved scenario: '+mode);
