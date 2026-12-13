@@ -323,6 +323,18 @@ jobs:
                   locale:u.locale||'en_US'
                 };
                 readiness.mappedProfileOnly=readiness.profileObject&&Object.entries(snapshot).every(([k,v])=>v===null||(Object.hasOwn(mapped,k)&&typeof v==='string'&&v===mapped[k]));
+                if(mode==='app-lifecycle-preflight'&&readiness.profileObject){
+                  // Only fixed schema labels and types, never raw values or unknown keys.
+                  const known=['userName','username','login','email','firstName','givenName','lastName','familyName','displayName','locale','externalId','active','emails','groups','name','middleName','honorificPrefix','honorificSuffix','preferredLanguage','timezone','userType','title','department','organization','division','employeeNumber','costCenter','manager','nickName','profileUrl','phoneNumbers','addresses'];
+                  const kind=v=>v===null?'null':Array.isArray(v)?'array':typeof v;
+                  let unknown=0;
+                  for(const [key,value] of Object.entries(snapshot)){
+                    if(!known.includes(key)){unknown++;continue;}
+                    const matches=value===null?'null':!Object.hasOwn(mapped,key)?'not-mapped':value===mapped[key]?'equal':'different';
+                    console.log('Assignment field '+key+': '+kind(value)+' '+matches);
+                  }
+                  console.log('Assignment unknown field count: '+unknown);
+                }
                 for(const [check,ok] of Object.entries(readiness))console.log('Lifecycle readiness '+check+': '+(ok?'PASS':'FAIL'));
                 const ready=Object.entries(readiness).every(([check,ok])=>check==='reactivateFeatureAdvertised'||ok);
                 requireCondition(ready);
