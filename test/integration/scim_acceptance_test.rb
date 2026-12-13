@@ -62,6 +62,35 @@ class ScimAcceptanceTest < ActionDispatch::IntegrationTest
     assert_equal "Not found", request_scim(:get, "/Users", "entra", expected: 404)
   end
 
+  test "observed Okta profile is persisted without password and isolated" do
+    payload = { schemas: [USER], userName: "alice@example.test",
+      name: { givenName: "Alice", familyName: "Synthetic" },
+      emails: [{ primary: true, value: "alice@example.test", type: "work" }],
+      displayName: "Alice Synthetic", locale: "en_US", externalId: "External-A",
+      groups: [], active: true, password: "synthetic-unused-password" }
+    request_scim(:post, "/Users", "entra", expected: 400, data: payload)
+    created = request_scim(:post, "/Users", "okta", expected: 201, data: payload)
+    id = created.fetch("id")
+    path = "/Users/#{id}"
+    expected = JSON.parse(payload.except(:password, :schemas).to_json)
+    assert_equal expected, created.slice(*expected.keys)
+    refute created.key?("password")
+    assert_equal expected, request_scim(:get, path, "okta", expected: 200).slice(*expected.keys)
+    record = ScimUser.find_by!(tenant_key: "r3-okta", directory_key: "okta", scim_id: id)
+    assert_equal "External-A", record.external_id
+    assert_equal expected.slice("name", "emails", "displayName", "locale"), record.scim_profile
+    refute_includes record.attributes.to_json, "synthetic-unused-password"
+    query = URI.encode_www_form(filter: 'externalId eq "External-A"')
+    assert_equal [id], request_scim(:get, "/Users?#{query}", "okta", expected: 200).fetch("Resources").map { |row| row.fetch("id") }
+    assert_empty request_scim(:get, "/Users?#{query}", "entra", expected: 200).fetch("Resources")
+    assert_equal "Updated", patch_scim(path, "okta", "replace", "name.givenName", "Updated").dig("name", "givenName")
+    request_scim(:get, path, "entra", expected: 404)
+    request_scim(:put, path, "okta", expected: 400, data: payload)
+    assert_equal "Updated", request_scim(:get, path, "okta", expected: 200).dig("name", "givenName")
+    assert_equal 1, ScimUser.where(tenant_key: "r3-okta").count
+    assert_equal 0, ScimUser.where(tenant_key: "r3-entra").count
+  end
+
   private
 
   def clean
