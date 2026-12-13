@@ -38,6 +38,31 @@ if bash script/render-start >"$LAB_EVIDENCE/invalid.log" 2>&1; then echo "Enable
 export LAB_OKTA_TOKEN="$(openssl rand -hex 32)" LAB_ENTRA_TOKEN="$(openssl rand -hex 32)"
 export CRMABLE_OKTA_TOKEN_SHA256="$(printf %s "$LAB_OKTA_TOKEN" | sha256sum | cut -d' ' -f1)"
 export CRMABLE_ENTRA_TOKEN_SHA256="$(printf %s "$LAB_ENTRA_TOKEN" | sha256sum | cut -d' ' -f1)"
+export CRMABLE_SCIM_DIAGNOSTICS=1
 launch
 python3 script/provider-lab-verify
+# Exercise the actual Rack capture without changing the accepted wire contract.
+python3 - <<'PY'
+import json, os, urllib.request, urllib.error
+payload = {"schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+           "userName": "diagnostic-private-marker@example.test",
+           "name": {"givenName": "diagnostic-private-marker"}}
+req = urllib.request.Request(os.environ["LAB_URL"] + "/scim/v2/Users",
+    data=json.dumps(payload).encode(), method="POST",
+    headers={"Content-Type": "application/scim+json",
+             "Authorization": "Bearer " + os.environ["LAB_OKTA_TOKEN"]})
+try:
+    urllib.request.urlopen(req, timeout=10)
+except urllib.error.HTTPError as exc:
+    assert exc.code == 400, exc.code
+else:
+    raise AssertionError("Unsupported profile must still fail closed")
+PY
+grep -q '"event":"scim_create_rejected"' "$LAB_EVIDENCE/server.log"
+grep -q '"givenName":"string"' "$LAB_EVIDENCE/server.log"
+if grep -q 'diagnostic-private-marker' "$LAB_EVIDENCE/server.log"; then
+  echo "Unexpected payload value in logs"; exit 1
+fi
+echo "Rejected create diagnostics verified without payload values"
+
 echo "Render startup and isolated SCIM acceptance passed"
