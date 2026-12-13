@@ -180,3 +180,13 @@ test('run five recovery accepts only Alice or empty membership on the recorded o
   const mapped=recoveryFixture({change,members:[{id:'00uAlice'}],mappings:[{sourceGroupId:'00gOrphan'}]});
   await assert.rejects(mapped.run());assert.equal(mapped.deletes.length,0);
 });
+
+test('run six recovery remains restricted to the recorded orphan and synthetic Alice',async()=>{
+  const change={created:'2026-12-13T17:45:26.000Z'};
+  for(const members of [[],[{id:'00uAlice'}]]){
+    const fixture=recoveryFixture({change,members});await fixture.run();assert.equal(fixture.deletes.length,1);
+  }
+  for(const config of [{change,members:[{id:'00uOther'}]},{change,mappings:[{sourceGroupId:'00gOrphan'}]},{change,downstream:[{id:'target'}]},{change:{created:'2026-12-13T17:45:29Z'}}]){
+    const fixture=recoveryFixture(config);await assert.rejects(fixture.run());assert.equal(fixture.deletes.length,0);
+  }
+});
