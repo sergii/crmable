@@ -1,0 +1,111 @@
+name: Okta read-only smoke
+on:
+  push:
+    branches: [r3/okta-oauth-readonly]
+    paths: ['.github/workflows/okta-readonly.yml']
+  workflow_dispatch:
+permissions: {}
+jobs:
+  smoke:
+    if: github.repository == 'sergii/crmable' && (github.ref == 'refs/heads/r3/okta-oauth-readonly' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 4
+    steps:
+      - name: Verify Okta OAuth and read-only scopes
+        env:
+          OKTA_PRIVATE_JWK: ${{ secrets.OKTA_PRIVATE_JWK }}
+        run: |
+          node --input-type=module <<'JS'
+          import { createPrivateKey, generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
+          const origin = 'https://integrator-9459477.okta.com';
+          const clientId = '0oa1ax1mky91ShGI9698';
+          const tokenUrl = origin + '/oauth2/v1/token';
+          const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
+          const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+          const now = () => Math.floor(Date.now() / 1000);
+          let stage = 'secret';
+          function requireCondition(condition) {
+            if (!condition) throw new Error('check failed');
+          }
+          function jwt(header, payload, key) {
+            const data = enc(header) + '.' + enc(payload);
+            const hash = {RS256:'sha256', RS384:'sha384', RS512:'sha512', ES256:'sha256', ES384:'sha384', ES512:'sha512'}[header.alg];
+            requireCondition(hash);
+            const signature = sign(hash, Buffer.from(data), header.alg.startsWith('ES') ? {key, dsaEncoding:'ieee-p1363'} : key);
+            return data + '.' + signature.toString('base64url');
+          }
+          const knownErrors = ['invalid_client','invalid_grant','invalid_scope','invalid_request','unauthorized_client','use_dpop_nonce','invalid_dpop_proof','access_denied'];
+          function safeError(body) {
+            return knownErrors.includes(body?.error) ? body.error : 'other';
+          }
+          async function readJson(response) {
+            try { return await response.json(); } catch { return null; }
+          }
+          try {
+            requireCondition(process.env.OKTA_PRIVATE_JWK);
+            console.log('Secret configured: PASS');
+            stage = 'JWK validation';
+            const raw = JSON.parse(process.env.OKTA_PRIVATE_JWK);
+            const jwk = Array.isArray(raw.keys) && raw.keys.length === 1 ? raw.keys[0] : raw;
+            requireCondition(typeof jwk.kid === 'string' && jwk.kid.length > 0 && typeof jwk.d === 'string');
+            const alg = jwk.alg || (jwk.kty === 'RSA' ? 'RS256' : { 'P-256':'ES256', 'P-384':'ES384', 'P-521':'ES512' }[jwk.crv]);
+            requireCondition((jwk.kty === 'RSA' && ['RS256','RS384','RS512'].includes(alg)) || (jwk.kty === 'EC' && ['ES256','ES384','ES512'].includes(alg)));
+            const clientKey = createPrivateKey({key:jwk,format:'jwk'});
+            delete process.env.OKTA_PRIVATE_JWK;
+            console.log('Private signing JWK: PASS');
+            stage = 'DPoP key generation';
+            const {privateKey: proofKey, publicKey} = generateKeyPairSync('rsa',{modulusLength:2048});
+            const proofJwk = publicKey.export({format:'jwk'});
+            function proof(method, url, nonce, token) {
+              const uri = new URL(url);
+              const payload = {htm:method,htu:uri.origin+uri.pathname,iat:now(),jti:randomUUID()};
+              if (nonce) payload.nonce = nonce;
+              if (token) payload.ath = createHash('sha256').update(token).digest('base64url');
+              return jwt({typ:'dpop+jwt',alg:'RS256',jwk:proofJwk},payload,proofKey);
+            }
+            stage = 'OAuth token';
+            let nonce, tokenBody;
+            for (let attempt=0; attempt<3; attempt++) {
+              const assertion = jwt({alg,kid:jwk.kid,typ:'JWT'},{iss:clientId,sub:clientId,aud:tokenUrl,iat:now(),exp:now()+120,jti:randomUUID()},clientKey);
+              const response = await fetch(tokenUrl,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
+                headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json','DPoP':proof('POST',tokenUrl,nonce)},
+                body:new URLSearchParams({grant_type:'client_credentials',client_assertion_type:'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',client_assertion:assertion,scope:scopes.join(' ')})});
+              const body = await readJson(response);
+              if (response.ok) { tokenBody=body; break; }
+              const nextNonce = response.headers.get('dpop-nonce');
+              if (nextNonce && (body?.error === 'use_dpop_nonce' || response.status === 400 || response.status === 401) && attempt<2) {
+                nonce=nextNonce; console.log('DPoP nonce challenge: received'); continue;
+              }
+              console.log('OAuth token: HTTP '+response.status+' '+safeError(body)); throw new Error('token rejected');
+            }
+            requireCondition(tokenBody && typeof tokenBody.access_token === 'string');
+            requireCondition(String(tokenBody.token_type).toLowerCase() === 'dpop');
+            const actualScopes = new Set(String(tokenBody.scope || '').split(/\s+/));
+            requireCondition(scopes.every(scope => actualScopes.has(scope)) && actualScopes.size === scopes.length);
+            console.log('OAuth token: PASS (DPoP, exact four read scopes)');
+            const token=tokenBody.access_token;
+            let failed=false;
+            for (const [label,path] of [['Users','/api/v1/users?limit=10'],['Groups','/api/v1/groups?limit=10'],['Applications','/api/v1/apps?limit=10'],['System Logs','/api/v1/logs?limit=1']]) {
+              stage=label;
+              const url=origin+path;
+              let resourceNonce;
+              for(let attempt=0;attempt<2;attempt++){
+                const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(15000),headers:{Accept:'application/json',Authorization:'DPoP '+token,DPoP:proof('GET',url,resourceNonce,token)}});
+                const nextNonce=response.headers.get('dpop-nonce');
+                const body=await readJson(response);
+                if(!response.ok && nextNonce && response.status===401 && attempt===0){resourceNonce=nextNonce;continue;}
+                const ok=response.ok&&Array.isArray(body);
+                console.log(label+': HTTP '+response.status+' '+(ok?'PASS':'FAIL'));
+                if(ok&&label==='Users')console.log('Alice present in returned page: '+(body.some(user=>user.profile?.login==='alice@crmable.app')?'yes':'no'));
+                failed ||= !ok;
+                break;
+              }
+            }
+            stage='read-only checks';
+            requireCondition(!failed);
+            console.log('Read-only smoke: PASS');
+          } catch {
+            console.log('Smoke failed at: '+stage);
+            process.exitCode=1;
+          }
+          JS
