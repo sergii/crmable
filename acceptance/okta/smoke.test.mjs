@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { boundedRestoreProfile, sameProfile, matchingEvents } from './smoke.mjs';
+import { boundedRestoreProfile, sameProfile, matchingEvents, readBackUser } from './smoke.mjs';
 
 test('snapshot preserves bounded scalar attributes and omits nulls',()=>{
   assert.deepEqual(boundedRestoreProfile({givenName:'Alice',active:true,count:0,department:null}),{givenName:'Alice',active:true,count:0});
@@ -26,4 +26,22 @@ test('provider events must match the exact user, app, type, time and unseen UUID
   const event={eventType:type,target:[{id:uid},{id:appId}],published:since,uuid:'fresh',outcome:{result:'SUCCESS'}};
   const result=matchingEvents([event,{...event,uuid:'seen'},{...event,target:[{id:uid}]},{...event,target:[{id:'user-b'},{id:appId}]},{...event,eventType:'other'},{...event,published:'2026-12-13T11:51:39.999Z'},{...event,uuid:null}],{types:[type],uid,appId,since,seen:new Set(['seen'])});
   assert.deepEqual(result,[event]);
+});
+
+test('readback uses only fixed-origin authenticated GET and checks persisted values',async()=>{
+  const token='a'.repeat(43),id='synthetic-id';
+  const user={schemas:['urn:ietf:params:scim:schemas:core:2.0:User'],id,userName:'alice@crmable.app',active:false,name:{givenName:'Alice'}};
+  const fetcher=async(url,options)=>{
+    assert.equal(url,'https://scim.crmable.app/scim/v2/Users/synthetic-id');
+    assert.equal(options.method,'GET');
+    assert.equal(options.redirect,'error');
+    assert.equal(options.headers.Authorization,'Bearer '+token);
+    return {status:200,json:async()=>user};
+  };
+  await readBackUser({token,id,active:false,givenName:'Alice',fetcher});
+  await assert.rejects(readBackUser({token,id,active:true,givenName:'Alice',fetcher}),/mismatch/);
+  await assert.rejects(readBackUser({token,id,active:false,givenName:'Other',fetcher}),/mismatch/);
+  await assert.rejects(readBackUser({token,id,active:false,givenName:'Alice',fetcher:async()=>({status:401})}),/rejected/);
+  await assert.rejects(readBackUser({token,id:'../../other',active:false,givenName:'Alice',fetcher:async()=>assert.fail('network must not run')}),/identifier/);
+  await assert.rejects(readBackUser({token:'',id,active:false,givenName:'Alice',fetcher:async()=>assert.fail('network must not run')}),/credential/);
 });
