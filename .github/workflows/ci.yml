@@ -31,6 +31,13 @@ jobs:
         with:
           bundler: '4.0.20'
           bundler-cache: true
+      - name: Check Okta acceptance script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk '/^          node --input-type=module <<.JS./ { capture=1; next } /^          JS$/ { capture=0; exit } capture { sub(/^          /,""); print }' .github/workflows/okta-readonly.yml > "$RUNNER_TEMP/okta-acceptance.mjs"
+          test -s "$RUNNER_TEMP/okta-acceptance.mjs"
+          node --check "$RUNNER_TEMP/okta-acceptance.mjs"
       - run: bin/rails db:migrate
       - run: git diff --exit-code -- db/schema.rb
       - run: bin/rails zeitwerk:check
