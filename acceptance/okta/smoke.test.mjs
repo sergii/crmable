@@ -150,7 +150,7 @@ function recoveryFixture({change={},members=[],apps=[],mappings=[],downstream=[]
     assert.fail('unexpected recovery call '+path);
   };
   const scimGet=async()=>({status:200,body:{schemas:['urn:ietf:params:scim:api:messages:2.0:ListResponse'],Resources:downstream,totalResults:downstream.length}});
-  return {deletes,run:()=>recoverOrphanGroup({api,scimGet,appId:'0oaApp',assignmentGroupId:'00gAssignment',attempts:2,pause:async()=>{}})};
+  return {deletes,run:()=>recoverOrphanGroup({api,scimGet,appId:'0oaApp',assignmentGroupId:'00gAssignment',uid:'00uAlice',attempts:2,pause:async()=>{}})};
 }
 test('recovery deletes only the recorded empty orphan and verifies absence',async()=>{
   const fixture=recoveryFixture();await fixture.run();assert.equal(fixture.deletes.length,1);
@@ -167,4 +167,16 @@ test('recovery fails closed for foreign, nonempty, mapped or ambiguous state',as
   ]){
     const fixture=recoveryFixture(config);await assert.rejects(fixture.run());assert.deepEqual(fixture.deletes,[]);
   }
+});
+
+test('run five recovery accepts only Alice or empty membership on the recorded orphan',async()=>{
+  const change={created:'2026-12-13T17:23:59.000Z'};
+  for(const members of [[],[{id:'00uAlice'}]]){
+    const fixture=recoveryFixture({change,members});await fixture.run();assert.equal(fixture.deletes.length,1);
+  }
+  for(const members of [[{id:'00uOther'}],[{id:'00uAlice'},{id:'00uOther'}]]){
+    const fixture=recoveryFixture({change,members});await assert.rejects(fixture.run());assert.equal(fixture.deletes.length,0);
+  }
+  const mapped=recoveryFixture({change,members:[{id:'00uAlice'}],mappings:[{sourceGroupId:'00gOrphan'}]});
+  await assert.rejects(mapped.run());assert.equal(mapped.deletes.length,0);
 });
