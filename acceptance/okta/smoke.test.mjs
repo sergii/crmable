@@ -190,3 +190,13 @@ test('run six recovery remains restricted to the recorded orphan and synthetic A
     const fixture=recoveryFixture(config);await assert.rejects(fixture.run());assert.equal(fixture.deletes.length,0);
   }
 });
+
+test('run seven recovery remains restricted to the recorded orphan and synthetic Alice',async()=>{
+  const change={created:'2026-12-13T20:38:20.000Z'};
+  for(const members of [[],[{id:'00uAlice'}]]){
+    const fixture=recoveryFixture({change,members});await fixture.run();assert.equal(fixture.deletes.length,1);
+  }
+  for(const config of [{change,members:[{id:'00uOther'}]},{change,mappings:[{sourceGroupId:'00gOrphan'}]},{change,downstream:[{id:'target'}]},{change:{created:'2026-12-13T20:38:23Z'}}]){
+    const fixture=recoveryFixture(config);await assert.rejects(fixture.run());assert.equal(fixture.deletes.length,0);
+  }
+});

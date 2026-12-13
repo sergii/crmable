@@ -182,7 +182,7 @@ jobs:
             if(!rows.length){log('Group recovery: PASS (already clean)');return;}
             const candidate=rows[0],gid=candidate.id,path='/api/v1/groups/'+gid;
             // Restrict recovery to the recorded incidents, never a general namespace sweep.
-            const windows=[['2026-12-13T16:20:54Z','2026-12-13T16:20:57Z'],['2026-12-13T17:23:58Z','2026-12-13T17:24:01Z'],['2026-12-13T17:45:25Z','2026-12-13T17:45:28Z']];
+            const windows=[['2026-12-13T16:20:54Z','2026-12-13T16:20:57Z'],['2026-12-13T17:23:58Z','2026-12-13T17:24:01Z'],['2026-12-13T17:45:25Z','2026-12-13T17:45:28Z'],['2026-12-13T20:38:19Z','2026-12-13T20:38:22Z']];
             const incident=g=>windows.findIndex(([from,to])=>Date.parse(g.created)>=Date.parse(from)&&Date.parse(g.created)<=Date.parse(to));
             const owned=g=>g?.id===gid&&/^00g[A-Za-z0-9]+$/.test(gid)&&gid!==assignmentGroupId&&
               g.type==='OKTA_GROUP'&&g.profile?.name===name&&
