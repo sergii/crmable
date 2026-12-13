@@ -100,6 +100,55 @@ jobs:
             }
             stage='read-only checks';
             requireCondition(!failed);
+
+            // Inspect only the synthetic acceptance user's assignment.
+            async function get(path) {
+              const url=origin+path;
+              let resourceNonce;
+              for(let attempt=0;attempt<3;attempt++){
+                const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(15000),headers:{Accept:'application/json',Authorization:'DPoP '+token,DPoP:proof('GET',url,resourceNonce,token)}});
+                const nextNonce=response.headers.get('dpop-nonce');
+                const body=await readJson(response);
+                if(!response.ok && nextNonce && response.status===401 && attempt<2){resourceNonce=nextNonce;continue;}
+                return {status:response.status,body,hasNext:/rel="next"/.test(response.headers.get('link')||'')};
+              }
+              throw new Error('resource nonce rejected');
+            }
+            stage='synthetic user lookup';
+            const user=await get('/api/v1/users/'+encodeURIComponent('alice@crmable.app'));
+            console.log('Synthetic user lookup: HTTP '+user.status);
+            requireCondition(user.status===200 && user.body?.profile?.login==='alice@crmable.app' && /^00u[A-Za-z0-9]+$/.test(user.body.id));
+            const uid=user.body.id;
+            const appId='0oa1awxpkupb7eYWr698';
+            stage='synthetic app assignment';
+            const assignment=await get('/api/v1/apps/'+appId+'/users/'+uid);
+            console.log('Synthetic app assignment: HTTP '+assignment.status);
+            if(assignment.status===200){
+              const a=assignment.body;
+              const statuses=['ACTIVE','INACTIVE','PROVISIONED','DEPROVISIONED','STAGED','SUSPENDED','PASSWORD_EXPIRED','RECOVERY','LOCKED_OUT'];
+              const syncStates=['SYNCHRONIZED','UNSYNCHRONIZED','OUT_OF_SYNC','SYNCING','NOT_SYNCHRONIZED','ERROR'];
+              console.log('Assignment status: '+(statuses.includes(a?.status)?a.status:'unknown'));
+              console.log('Assignment sync state: '+(syncStates.includes(a?.syncState)?a.syncState:'unknown'));
+              console.log('Assignment downstream identifier present: '+(typeof a?.externalId==='string'&&a.externalId.length>0?'yes':'no'));
+            }
+            stage='synthetic provisioning history';
+            const eventTypes=['application.provision.user.push','application.provision.user.push_profile','application.provision.user.deactivate','application.provision.user.reactivate','application.provision.user.activate','application.provision.user.deprovision','application.provision.user.verify_exists','application.provision.user.sync'];
+            const since=new Date(Date.now()-24*60*60*1000).toISOString();
+            const until=new Date().toISOString();
+            const filter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and ('+eventTypes.map(t=>'eventType eq "'+t+'"').join(' or ')+')';
+            const history=await get('/api/v1/logs?'+new URLSearchParams({since,until,filter,limit:'100',sortOrder:'DESCENDING'}));
+            console.log('Provisioning history: HTTP '+history.status);
+            requireCondition(history.status===200&&Array.isArray(history.body));
+            const outcomes=['SUCCESS','FAILURE','SKIPPED','ALLOW','DENY','UNKNOWN'];
+            const events=history.body.filter(e=>eventTypes.includes(e.eventType)&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId));
+            for(const event of events){
+              const date=Date.parse(event.published);
+              if(!Number.isFinite(date))continue;
+              console.log('Provisioning event: '+new Date(date).toISOString()+' '+event.eventType+' '+(outcomes.includes(event.outcome?.result)?event.outcome.result:'UNKNOWN'));
+            }
+            console.log('Provisioning evidence page truncated: '+(history.hasNext?'yes':'no'));
+            console.log('Matching provisioning events: '+events.length);
+            requireCondition(assignment.status===200);
             console.log('Read-only smoke: PASS');
           } catch {
             console.log('Smoke failed at: '+stage);
