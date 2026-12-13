@@ -27,3 +27,5 @@ app-lifecycle-verified require independent GET before any mutation, after
 the provider update/deactivation, and following restoration/reactivation.
 Missing credentials fail closed before any writes. Original provider-only
 scenarios remain available and must not be counted as independent readback.
+
+Baseline readback also verifies last name, mapped email, absence of a password attribute and exactly one matching userName via a scoped SCIM list. The credential is supplied only to the three verified modes. This is not a proof of every profile attribute or direct database state.

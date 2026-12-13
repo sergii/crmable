@@ -30,7 +30,7 @@ test('provider events must match the exact user, app, type, time and unseen UUID
 
 test('readback uses only fixed-origin authenticated GET and checks persisted values',async()=>{
   const token='a'.repeat(43),id='synthetic-id';
-  const user={schemas:['urn:ietf:params:scim:schemas:core:2.0:User'],id,userName:'alice@crmable.app',active:false,name:{givenName:'Alice'}};
+  const user={schemas:['urn:ietf:params:scim:schemas:core:2.0:User'],id,userName:'alice@crmable.app',active:false,name:{givenName:'Alice',familyName:'Example'},emails:[{value:'alice@crmable.app'}]};
   const fetcher=async(url,options)=>{
     assert.equal(url,'https://scim.crmable.app/scim/v2/Users/synthetic-id');
     assert.equal(options.method,'GET');
@@ -38,10 +38,31 @@ test('readback uses only fixed-origin authenticated GET and checks persisted val
     assert.equal(options.headers.Authorization,'Bearer '+token);
     return {status:200,json:async()=>user};
   };
-  await readBackUser({token,id,active:false,givenName:'Alice',fetcher});
-  await assert.rejects(readBackUser({token,id,active:true,givenName:'Alice',fetcher}),/mismatch/);
-  await assert.rejects(readBackUser({token,id,active:false,givenName:'Other',fetcher}),/mismatch/);
-  await assert.rejects(readBackUser({token,id,active:false,givenName:'Alice',fetcher:async()=>({status:401})}),/rejected/);
-  await assert.rejects(readBackUser({token,id:'../../other',active:false,givenName:'Alice',fetcher:async()=>assert.fail('network must not run')}),/identifier/);
-  await assert.rejects(readBackUser({token:'',id,active:false,givenName:'Alice',fetcher:async()=>assert.fail('network must not run')}),/credential/);
+  await readBackUser({familyName:'Example',email:'alice@crmable.app',token,id,active:false,givenName:'Alice',fetcher});
+  await assert.rejects(readBackUser({familyName:'Example',email:'alice@crmable.app',token,id,active:true,givenName:'Alice',fetcher}),/mismatch/);
+  await assert.rejects(readBackUser({familyName:'Example',email:'alice@crmable.app',token,id,active:false,givenName:'Other',fetcher}),/mismatch/);
+  await assert.rejects(readBackUser({familyName:'Example',email:'alice@crmable.app',token,id,active:false,givenName:'Alice',fetcher:async()=>({status:401})}),/rejected/);
+  await assert.rejects(readBackUser({familyName:'Example',email:'alice@crmable.app',token,id:'../../other',active:false,givenName:'Alice',fetcher:async()=>assert.fail('network must not run')}),/identifier/);
+  await assert.rejects(readBackUser({familyName:'Example',email:'alice@crmable.app',token:'',id,active:false,givenName:'Alice',fetcher:async()=>assert.fail('network must not run')}),/credential/);
+});
+
+test('baseline independently checks exact profile and unique scoped filter result',async()=>{
+  const args={token:'a'.repeat(43),id:'synthetic-id',active:true,givenName:'Alice',familyName:'Example',email:'alice@crmable.app',unique:true};
+  const user={schemas:['urn:ietf:params:scim:schemas:core:2.0:User'],id:args.id,userName:'alice@crmable.app',active:true,name:{givenName:'Alice',familyName:'Example'},emails:[{value:args.email}]};
+  const list={schemas:['urn:ietf:params:scim:api:messages:2.0:ListResponse'],totalResults:1,Resources:[user]};
+  const requests=[];
+  const fetcher=async(url,options)=>{
+    requests.push(url);assert.equal(options.method,'GET');assert.equal(options.redirect,'error');assert.equal(options.headers.Authorization,'Bearer '+args.token);
+    if(url.includes('?')){
+      const parsed=new URL(url);assert.equal(parsed.pathname,'/scim/v2/Users');assert.equal(parsed.searchParams.get('filter'),'userName eq "alice@crmable.app"');assert.equal(parsed.searchParams.get('count'),'2');
+    }
+    return {status:200,json:async()=>url.includes('?')?list:user};
+  };
+  await readBackUser({...args,fetcher});assert.equal(requests.length,2);
+  for(const change of [{totalResults:2},{Resources:[]},{Resources:[{...user,id:'other'}]}]){
+    await assert.rejects(readBackUser({...args,fetcher:async url=>({status:200,json:async()=>url.includes('?')?{...list,...change}:user})}),/uniqueness/);
+  }
+  for(const change of [{name:{givenName:'Alice',familyName:'Wrong'}},{emails:[]},{password:'fake'}]){
+    await assert.rejects(readBackUser({...args,fetcher:async()=>({status:200,json:async()=>({...user,...change})})}),/mismatch/);
+  }
 });

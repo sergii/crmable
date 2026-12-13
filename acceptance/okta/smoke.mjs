@@ -18,7 +18,7 @@ export function matchingEvents(events,{types,uid,appId,since,seen}) {
 }
 
 // Independent authenticated HTTP GET. Never log raw response, ID or token.
-export async function readBackUser({token,id,active,givenName,fetcher=fetch}) {
+export async function readBackUser({token,id,active,givenName,familyName,email,unique=false,fetcher=fetch}) {
   if(typeof token!=='string'||!/^[A-Za-z0-9_-]{43,128}$/.test(token))throw new Error('Missing or invalid SCIM readback credential');
   if(typeof id!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(id))throw new Error('Invalid downstream identifier');
   const response=await fetcher('https://scim.crmable.app/scim/v2/Users/'+encodeURIComponent(id),{
@@ -26,10 +26,24 @@ export async function readBackUser({token,id,active,givenName,fetcher=fetch}) {
     headers:{Authorization:'Bearer '+token,Accept:'application/scim+json'}
   });
   if(response.status!==200)throw new Error('Downstream readback rejected');
-  const user=await response.json();
-  if(!Array.isArray(user?.schemas)||!user.schemas.includes('urn:ietf:params:scim:schemas:core:2.0:User')||
-    user.id!==id||user.userName!=='alice@crmable.app'||user.active!==active||user.name?.givenName!==givenName)
-    throw new Error('Downstream readback mismatch');
+  if(typeof familyName!=='string'||!familyName||typeof email!=='string'||!email)
+    throw new Error('Missing expected profile');
+  const matches=user=>Array.isArray(user?.schemas)&&user.schemas.includes('urn:ietf:params:scim:schemas:core:2.0:User')&&
+    user.id===id&&user.userName==='alice@crmable.app'&&user.active===active&&user.name?.givenName===givenName&&
+    user.name?.familyName===familyName&&Array.isArray(user.emails)&&user.emails.some(e=>e?.value===email)&&!Object.hasOwn(user,'password');
+  if(!matches(await response.json()))throw new Error('Downstream readback mismatch');
+  if(unique){
+    const query=new URLSearchParams({filter:'userName eq "alice@crmable.app"',startIndex:'1',count:'2'});
+    const listResponse=await fetcher('https://scim.crmable.app/scim/v2/Users?'+query,{
+      method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),
+      headers:{Authorization:'Bearer '+token,Accept:'application/scim+json'}
+    });
+    if(listResponse.status!==200)throw new Error('Downstream filter rejected');
+    const list=await listResponse.json();
+    if(!Array.isArray(list?.schemas)||!list.schemas.includes('urn:ietf:params:scim:api:messages:2.0:ListResponse')||
+      list.totalResults!==1||!Array.isArray(list.Resources)||list.Resources.length!==1||!matches(list.Resources[0]))
+      throw new Error('Downstream uniqueness mismatch');
+  }
 }
 
 export async function run() {
@@ -210,7 +224,8 @@ export async function run() {
       console.log('Requested management scope grant: PASS (role enforcement not proven)');
       async function verifyUser(active,givenName,label){
         if(!verifyDownstream)return;
-        await readBackUser({token:readbackToken,id:assignment.body.externalId,active,givenName});
+        await readBackUser({token:readbackToken,id:assignment.body.externalId,active,givenName,
+          familyName:current.body.profile.lastName,email:current.body.profile.email,unique:label==='baseline'});
         console.log('Independent SCIM readback: '+label+' PASS');
       }
       if(verifyDownstream){
