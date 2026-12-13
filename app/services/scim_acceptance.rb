@@ -58,9 +58,11 @@ class ScimAcceptance
       },
       authorize_discovery: ->(principal:) { authorized?(principal) },
       directory: ScimDirectory,
-      membership: ScimMembership
+      membership: ScimMembership,
+      ignore_okta_create_password: true
     ) do |c|
-      c.resource :users, model: ScimUser, label: :user_name, folded_label: :name_key, active: :active
+      c.resource :users, model: ScimUser, label: :user_name, folded_label: :name_key, active: :active,
+        external_id: :external_id, profile: :scim_profile
       c.resource :groups, model: ScimGroup, label: :display_name, folded_label: :name_key
     end
     config.build(mount_path: ROOT)
