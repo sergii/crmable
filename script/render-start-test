@@ -58,8 +58,29 @@ except urllib.error.HTTPError as exc:
     assert exc.code == 400, exc.code
 else:
     raise AssertionError("Unknown attributes must still fail closed")
+# Capture a rejected PUT against a disposable user, then confirm no mutation.
+base = os.environ['LAB_URL'] + '/scim/v2/Users'
+headers = {'Content-Type': 'application/scim+json', 'Authorization': 'Bearer ' + os.environ['LAB_OKTA_TOKEN']}
+valid = {'schemas': payload['schemas'], 'userName': 'diagnostic-put@example.test'}
+with urllib.request.urlopen(urllib.request.Request(base, data=json.dumps(valid).encode(), headers=headers, method='POST'), timeout=10) as res:
+    assert res.status == 201
+    user = json.load(res)
+url = base + '/' + user['id']
+try:
+    try:
+        urllib.request.urlopen(urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method='PUT'), timeout=10)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == 400, exc.code
+    else:
+        raise AssertionError('Rejected replacement must stay rejected')
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=10) as res:
+        assert json.load(res)['userName'] == valid['userName']
+finally:
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers, method='DELETE'), timeout=10) as res:
+        assert res.status == 204
 PY
 grep -q '"event":"scim_create_rejected"' "$LAB_EVIDENCE/server.log"
+grep -q '"event":"scim_replace_rejected"' "$LAB_EVIDENCE/server.log"
 grep -q '"givenName":"string"' "$LAB_EVIDENCE/server.log"
 if grep -q 'diagnostic-private-marker' "$LAB_EVIDENCE/server.log"; then
   echo "Unexpected payload value in logs"; exit 1
