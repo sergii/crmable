@@ -65,7 +65,7 @@ jobs:
     if: github.repository == 'sergii/crmable' && github.ref == 'refs/heads/main'
     environment: okta-acceptance
     runs-on: ubuntu-24.04
-    timeout-minutes: 8
+    timeout-minutes: 12
     steps:
       - name: Verify Okta OAuth and selected acceptance scenario
         env:
@@ -353,9 +353,9 @@ jobs:
                 const originalId=original.externalId;
                 const seen=new Set();
                 const sameProfile=(a,b)=>a&&b&&Object.keys(a).length===Object.keys(b).length&&Object.entries(a).every(([k,v])=>Object.hasOwn(b,k)&&b[k]===v);
-                async function waitLifecycle(since,types,label){
+                async function waitLifecycle(since,types,label,timeoutMs=90000){
                   const filter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and ('+types.map(t=>'eventType eq "'+t+'"').join(' or ')+')';
-                  const deadline=Date.now()+75000;
+                  const deadline=Date.now()+timeoutMs;
                   while(Date.now()<deadline){
                     const result=await get('/api/v1/logs?'+new URLSearchParams({since,until:new Date().toISOString(),filter,limit:'100',sortOrder:'DESCENDING'}));
                     requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
@@ -379,6 +379,21 @@ jobs:
                   throw new Error('assignment transition not confirmed');
                 }
                 console.log('Direct synthetic assignment and restorable profile: PASS');
+                // Wake the fixed disposable downstream service before any mutation.
+                // No Okta token or customer data is sent to this health endpoint.
+                stage='downstream readiness';
+                const warmDeadline=Date.now()+90000;
+                let warm=false;
+                while(Date.now()<warmDeadline){
+                  try {
+                    const health=await fetch('https://scim.crmable.app/up',{redirect:'error',signal:AbortSignal.timeout(15000)});
+                    if(health.status===200){await health.body?.cancel();warm=true;break;}
+                    await health.body?.cancel();
+                  }catch{/* Retry only the unauthenticated health check. */}
+                  await new Promise(resolve=>setTimeout(resolve,3000));
+                }
+                requireCondition(warm);
+                console.log('Downstream health: PASS');
                 let attempted=false, removalAccepted=false;
                 try {
                   stage='synthetic app unassignment';
@@ -388,9 +403,12 @@ jobs:
                   requireCondition(removed.status===204);
                   removalAccepted=true;
                   console.log('Synthetic app unassignment: HTTP 204');
-                  await waitLifecycle(started,['application.provision.user.deactivate'],'Deactivate');
+                  await waitLifecycle(started,['application.provision.user.deactivate'],'Deactivate',180000);
                   await waitAssignment(true);
                   console.log('App assignment absent: PASS');
+                } catch(error) {
+                  console.log('Primary lifecycle phase failed at: '+stage);
+                  throw error;
                 } finally {
                   if(attempted){
                     stage='restore synthetic app assignment';
