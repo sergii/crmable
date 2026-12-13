@@ -9,7 +9,7 @@ on:
         description: 'Read-only baseline, permission preflight, reversible profile or app lifecycle test'
         type: choice
         default: read-only
-        options: [read-only, preflight, profile-update, app-lifecycle-preflight, app-lifecycle]
+        options: [read-only, preflight, profile-update, app-lifecycle-preflight, app-lifecycle, user-readback, profile-update-verified, app-lifecycle-verified]
 permissions: {}
 concurrency:
   group: okta-acceptance
@@ -32,7 +32,7 @@ jobs:
         run: |
           node --input-type=module <<'REQUEST'
           import { appendFileSync } from 'node:fs';
-          const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle'];
+          const allowed = ['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified'];
           let mode;
           if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
             mode = process.env.MANUAL_MODE;
@@ -56,7 +56,7 @@ jobs:
             throw new Error('Unsupported event');
           }
           if (!allowed.includes(mode)) throw new Error('Unsupported scenario');
-          if (['profile-update','app-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+          if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
           appendFileSync(process.env.GITHUB_OUTPUT,'mode='+mode+'\n');
           console.log('Resolved scenario: '+mode);
           REQUEST
@@ -71,6 +71,7 @@ jobs:
         env:
           OKTA_PRIVATE_JWK: ${{ secrets.OKTA_PRIVATE_JWK }}
           ACCEPTANCE_MODE: ${{ needs.resolve.outputs.mode }}
+          CRMABLE_OKTA_READBACK_TOKEN: ${{ (needs.resolve.outputs.mode == 'user-readback' || needs.resolve.outputs.mode == 'profile-update-verified' || needs.resolve.outputs.mode == 'app-lifecycle-verified') && secrets.CRMABLE_OKTA_READBACK_TOKEN || '' }}
         run: |
           node --input-type=module <<'JS'
           import { createPrivateKey, generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
@@ -92,14 +93,47 @@ jobs:
             return events.filter(e=>types.includes(e.eventType)&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId)&&Date.parse(e.published)>=Date.parse(since)&&typeof e.uuid==='string'&&!seen.has(e.uuid));
           }
 
+          // Independent authenticated HTTP GET. Never log raw response, ID or token.
+          export async function readBackUser({token,id,active,givenName,familyName,email,unique=false,fetcher=fetch}) {
+            if(typeof token!=='string'||!/^[A-Za-z0-9_-]{43,128}$/.test(token))throw new Error('Missing or invalid SCIM readback credential');
+            if(typeof id!=='string'||!/^[A-Za-z0-9_-]{1,128}$/.test(id))throw new Error('Invalid downstream identifier');
+            const response=await fetcher('https://scim.crmable.app/scim/v2/Users/'+encodeURIComponent(id),{
+              method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),
+              headers:{Authorization:'Bearer '+token,Accept:'application/scim+json'}
+            });
+            if(response.status!==200)throw new Error('Downstream readback rejected');
+            if(typeof familyName!=='string'||!familyName||typeof email!=='string'||!email)
+              throw new Error('Missing expected profile');
+            const matches=user=>Array.isArray(user?.schemas)&&user.schemas.includes('urn:ietf:params:scim:schemas:core:2.0:User')&&
+              user.id===id&&user.userName==='alice@crmable.app'&&user.active===active&&user.name?.givenName===givenName&&
+              user.name?.familyName===familyName&&Array.isArray(user.emails)&&user.emails.some(e=>e?.value===email)&&!Object.hasOwn(user,'password');
+            if(!matches(await response.json()))throw new Error('Downstream readback mismatch');
+            if(unique){
+              const query=new URLSearchParams({filter:'userName eq "alice@crmable.app"',startIndex:'1',count:'2'});
+              const listResponse=await fetcher('https://scim.crmable.app/scim/v2/Users?'+query,{
+                method:'GET',redirect:'error',signal:AbortSignal.timeout(15000),
+                headers:{Authorization:'Bearer '+token,Accept:'application/scim+json'}
+              });
+              if(listResponse.status!==200)throw new Error('Downstream filter rejected');
+              const list=await listResponse.json();
+              if(!Array.isArray(list?.schemas)||!list.schemas.includes('urn:ietf:params:scim:api:messages:2.0:ListResponse')||
+                list.totalResults!==1||!Array.isArray(list.Resources)||list.Resources.length!==1||!matches(list.Resources[0]))
+                throw new Error('Downstream uniqueness mismatch');
+            }
+          }
+
           export async function run() {
             const origin = 'https://integrator-9459477.okta.com';
             const clientId = '0oa1ax1mky91ShGI9698';
             const tokenUrl = origin + '/oauth2/v1/token';
             const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
-            const mode = process.env.ACCEPTANCE_MODE;
-            if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle'].includes(mode)) throw new Error('Invalid mode');
-            if (['profile-update','app-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+            const requestedMode = process.env.ACCEPTANCE_MODE;
+            if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle','user-readback','profile-update-verified','app-lifecycle-verified'].includes(requestedMode)) throw new Error('Invalid mode');
+            if (['profile-update','app-lifecycle','profile-update-verified','app-lifecycle-verified'].includes(requestedMode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+            const verifyDownstream=['user-readback','profile-update-verified','app-lifecycle-verified'].includes(requestedMode);
+            const mode=requestedMode.replace(/-verified$/,'');
+            const readbackToken=verifyDownstream?process.env.CRMABLE_OKTA_READBACK_TOKEN:undefined;
+            delete process.env.CRMABLE_OKTA_READBACK_TOKEN;
             if (mode === 'profile-update' || mode === 'preflight') scopes.push('okta.users.manage');
             if (mode === 'preflight' || mode === 'app-lifecycle') scopes.push('okta.apps.manage');
             const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
@@ -123,6 +157,10 @@ jobs:
               try { return await response.json(); } catch { return null; }
             }
             try {
+              if(verifyDownstream){
+                stage='SCIM readback credential';
+                requireCondition(typeof readbackToken==='string'&&/^[A-Za-z0-9_-]{43,128}$/.test(readbackToken));
+              }
               requireCondition(process.env.OKTA_PRIVATE_JWK);
               console.log('Secret configured: PASS');
               stage = 'JWK validation';
@@ -260,7 +298,19 @@ jobs:
                 requireCondition(current.status===200&&current.body?.id===uid&&current.body.profile?.login==='alice@crmable.app'&&current.body.profile.firstName==='Alice'&&typeof current.etag==='string'&&current.etag.length>0);
                 console.log('Isolated synthetic target and ETag: PASS');
                 console.log('Requested management scope grant: PASS (role enforcement not proven)');
-                if(mode==='profile-update'){
+                async function verifyUser(active,givenName,label){
+                  if(!verifyDownstream)return;
+                  await readBackUser({token:readbackToken,id:assignment.body.externalId,active,givenName,
+                    familyName:current.body.profile.lastName,email:current.body.profile.email,unique:label==='baseline'});
+                  console.log('Independent SCIM readback: '+label+' PASS');
+                }
+                if(verifyDownstream){
+                  stage='independent baseline readback';
+                  await verifyUser(true,'Alice','baseline');
+                }
+                if(mode==='user-readback'){
+                  console.log('Readback only: PASS (no mutations)');
+                }else if(mode==='profile-update'){
                   stage='profile-update readiness';
                   requireCondition(Array.isArray(app.body.features)&&app.body.features.includes('PUSH_PROFILE_UPDATES'));
                   const original='Alice';
@@ -293,6 +343,8 @@ jobs:
                     const after=await get('/api/v1/apps/'+appId+'/users/'+uid);
                     requireCondition(after.status===200&&after.body?.externalId===externalId&&after.body.syncState==='SYNCHRONIZED');
                     console.log('Assignment identifier preserved: PASS');
+                    stage='independent updated profile readback';
+                    await verifyUser(true,temporary,'updated profile');
                   } finally {
                     if(attempted){
                       stage='restore synthetic profile';
@@ -312,6 +364,8 @@ jobs:
                       const final=await get(path);
                       requireCondition(final.status===200&&final.body?.profile?.firstName===original);
                       console.log('Original firstName read-back: PASS');
+                      stage='independent restored profile readback';
+                      await verifyUser(true,original,'restored profile');
                     }
                   }
                   console.log('Profile lifecycle provider evidence: PASS');
@@ -421,6 +475,8 @@ jobs:
                     await waitLifecycle(started,['application.provision.user.deactivate'],'Deactivate',180000);
                     await waitAssignment(true);
                     console.log('App assignment absent: PASS');
+                    stage='independent deactivated user readback';
+                    await verifyUser(false,'Alice','deactivated user');
                   } catch(error) {
                     console.log('Primary lifecycle phase failed at: '+stage);
                     throw error;
@@ -457,13 +513,15 @@ jobs:
                       requireCondition(finalUser.status===200&&finalUser.body?.id===uid&&finalUser.body.profile?.login===login&&finalUser.body.status===current.body.status);
                       console.log('Original app assignment and identifier restored: PASS');
                       console.log('Org user status unchanged: PASS');
+                      stage='independent reactivated user readback';
+                      await verifyUser(true,'Alice','reactivated user');
                     }
                   }
                   console.log('App lifecycle provider evidence: PASS');
                   }
                 }else console.log('Permission preflight: PASS (no mutations)');
               }
-              console.log('Acceptance scenario: PASS ('+mode+')');
+              console.log('Acceptance scenario: PASS ('+requestedMode+')');
             } catch {
               console.log('Smoke failed at: '+stage);
               process.exitCode=1;
