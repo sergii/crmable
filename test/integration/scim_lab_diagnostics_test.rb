@@ -35,4 +35,33 @@ class ScimLabDiagnosticsTest < ActiveSupport::TestCase
     malformed.read
     assert_equal "unavailable", ScimLabDiagnostics.record(malformed, [])[:shape]
   end
+  test "group PATCH diagnostics retain structural operation evidence without raw values" do
+    secret = "fixture-sensitive-identifier"
+    payload = { "schemas" => [ScimLabDiagnostics::GROUP_PATCH_SCHEMA],
+      "Operations" => [
+        { "op" => "ADD", "path" => "members", "value" => [{ "value" => secret, "display" => secret, "$ref" => secret, "type" => "User", secret => secret }] },
+        { "op" => "remove", "path" => "members[value eq \"#{secret}\"]" },
+        { "op" => "replace", "path" => secret, "value" => { "id" => secret, "meta" => { "location" => secret } } }
+      ] }
+    raw = JSON.generate(payload)
+    input = ScimLabDiagnostics::Input.new(StringIO.new(raw))
+    assert_equal raw, input.read
+    result = ScimLabDiagnostics.record(input, [JSON.generate("scimType" => "invalidValue", "detail" => secret)], operation: :group_patch)
+    assert_equal "scim_group_patch_rejected", result[:event]
+    assert_equal "invalidValue", result[:scim_type]
+    ops = result.dig(:shape, :fields, "Operations", :items)
+    assert_equal %w[add remove replace], ops.map { |op| op[:fields]["op"] }
+    assert_equal %w[members member_equality_filter other_path], ops.map { |op| op[:fields]["path"] }
+    member = ops.first.dig(:fields, "value", :items, 0)
+    assert_equal "string", member.dig(:fields, "$ref")
+    assert_equal "User", member.dig(:fields, "type")
+    assert_equal 1, member[:unknown_fields]
+    refute_includes JSON.generate(result), secret
+  end
+
+  test "group PATCH diagnostics refuse duplicate keys and malformed JSON" do
+    input = ScimLabDiagnostics::Input.new(StringIO.new('{"Operations":[],"Operations":[]}'))
+    input.read
+    assert_equal "unavailable", ScimLabDiagnostics.record(input, [], operation: :group_patch)[:shape]
+  end
 end
