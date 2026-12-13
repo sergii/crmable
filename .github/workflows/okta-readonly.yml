@@ -305,6 +305,8 @@ jobs:
                 requireCondition(!app.body.features.some(feature=>/GRANULAR|DELETE_USER|USER_DELETION/i.test(feature)));
                 const login='alice@crmable.app';
                 requireCondition(original.credentials?.userName===login);
+                requireCondition(!original.credentials?.password?.value);
+                requireCondition(!app.body.features.some(feature=>/PASSWORD/.test(feature)&&feature!=='PUSH_NEW_USERS_WITHOUT_PASSWORD'));
                 const snapshot=original.profile;
                 requireCondition(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot));
                 // Do not remove assignments with non-mapped/custom non-null profile values.
@@ -346,13 +348,14 @@ jobs:
                   throw new Error('assignment transition not confirmed');
                 }
                 console.log('Direct synthetic assignment and mapped profile: PASS');
-                let attempted=false;
+                let attempted=false, removalAccepted=false;
                 try {
                   stage='synthetic app unassignment';
                   const started=new Date().toISOString();
                   attempted=true;
                   const removed=await api('DELETE',assignedPath+'?sendEmail=false');
                   requireCondition(removed.status===204);
+                  removalAccepted=true;
                   console.log('Synthetic app unassignment: HTTP 204');
                   await waitLifecycle(started,['application.provision.user.deactivate'],'Deactivate');
                   await waitAssignment(true);
@@ -360,8 +363,13 @@ jobs:
                 } finally {
                   if(attempted){
                     stage='restore synthetic app assignment';
-                    const latest=await get(assignedPath);
+                    let latest=await get(assignedPath);
                     requireCondition(latest.status===200||latest.status===404);
+                    // An accepted asynchronous removal may not be visible yet. Do not
+                    // recreate while the old assignment is still being removed.
+                    if(latest.status===200&&(removalAccepted||['REVOKED','DEPROVISIONED','INACTIVE'].includes(latest.body?.status))){
+                      latest=await waitAssignment(true);
+                    }
                     if(latest.status===404){
                       const started=new Date().toISOString();
                       // Re-check the unchanged synthetic user and scope-defining group.
