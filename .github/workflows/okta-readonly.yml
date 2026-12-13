@@ -315,7 +315,7 @@ jobs:
                 readiness.noPasswordFeature=!features.some(feature=>/PASSWORD/.test(feature)&&feature!=='PUSH_NEW_USERS_WITHOUT_PASSWORD');
                 const snapshot=original.profile;
                 readiness.profileObject=Boolean(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot));
-                // Do not remove assignments with non-mapped/custom non-null profile values.
+                // Preserve app-specific profile values; mappings alone are not a backup.
                 const u=current.body.profile;
                 const mapped={
                   userName:login,username:login,login,email:u.email,firstName:u.firstName,givenName:u.firstName,
@@ -323,6 +323,13 @@ jobs:
                   locale:u.locale||'en_US'
                 };
                 readiness.mappedProfileOnly=readiness.profileObject&&Object.entries(snapshot).every(([k,v])=>v===null||(Object.hasOwn(mapped,k)&&typeof v==='string'&&v===mapped[k]));
+                // Okta assign API applies mappings before explicitly supplied profile values.
+                // Restore only a bounded scalar profile from the same app and user; never credentials.
+                const entries=readiness.profileObject?Object.entries(snapshot):[];
+                const safeKey=k=>/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(k)&&!/password|secret|token|credential|private.?key|api.?key|authorization|authentication|session|recovery|otp|pinCode|constructor|prototype/i.test(k);
+                const safeValue=v=>v===null||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v))||(typeof v==='string'&&Buffer.byteLength(v,'utf8')<=2048&&!/[\u0000-\u001f\u007f]/.test(v));
+                readiness.restorableProfile=readiness.profileObject&&entries.length<=64&&Buffer.byteLength(JSON.stringify(snapshot),'utf8')<=16384&&entries.every(([k,v])=>safeKey(k)&&safeValue(v));
+                const restoreProfile=readiness.restorableProfile?Object.fromEntries(entries.filter(([,v])=>v!==null)):null;
                 if(mode==='app-lifecycle-preflight'&&readiness.profileObject){
                   // Only fixed schema labels and types, never raw values or unknown keys.
                   const known=['userName','username','login','email','firstName','givenName','lastName','familyName','displayName','locale','externalId','active','emails','groups','name','middleName','honorificPrefix','honorificSuffix','preferredLanguage','timezone','userType','title','department','organization','division','employeeNumber','costCenter','manager','nickName','profileUrl','phoneNumbers','addresses'];
@@ -336,7 +343,7 @@ jobs:
                   console.log('Assignment unknown field count: '+unknown);
                 }
                 for(const [check,ok] of Object.entries(readiness))console.log('Lifecycle readiness '+check+': '+(ok?'PASS':'FAIL'));
-                const ready=Object.entries(readiness).every(([check,ok])=>check==='reactivateFeatureAdvertised'||ok);
+                const ready=Object.entries(readiness).every(([check,ok])=>['reactivateFeatureAdvertised','mappedProfileOnly'].includes(check)||ok);
                 requireCondition(ready);
                 if(mode==='app-lifecycle-preflight'){
                   console.log('Lifecycle preflight: PASS (no mutations)');
@@ -371,7 +378,7 @@ jobs:
                   }
                   throw new Error('assignment transition not confirmed');
                 }
-                console.log('Direct synthetic assignment and mapped profile: PASS');
+                console.log('Direct synthetic assignment and restorable profile: PASS');
                 let attempted=false, removalAccepted=false;
                 try {
                   stage='synthetic app unassignment';
@@ -401,8 +408,9 @@ jobs:
                       requireCondition(latestUser.status===200&&latestUser.body?.id===uid&&latestUser.body.profile?.login===login&&latestUser.body.profile.firstName==='Alice'&&latestUser.body.status===current.body.status);
                       const stillMembers=await get('/api/v1/groups/'+matches[0].id+'/users?limit=2');
                       requireCondition(stillMembers.status===200&&Array.isArray(stillMembers.body)&&!stillMembers.hasNext&&stillMembers.body.length===1&&stillMembers.body[0].id===uid);
-                      // Mapped profile attributes are reconstructed by Okta; never replay credentials or arbitrary fields.
-                      const assigned=await api('POST',appPath,{id:uid,scope:'USER',credentials:{userName:login}});
+                      // Explicitly restore the original bounded app profile in the same assignment.
+                      // Omitted nulls are populated by mappings; exact final comparison remains mandatory.
+                      const assigned=await api('POST',appPath,{id:uid,scope:'USER',credentials:{userName:login},profile:restoreProfile});
                       requireCondition(assigned.status===200&&assigned.body?.id===uid);
                       console.log('Synthetic app reassignment: HTTP 200');
                       await waitLifecycle(started,['application.provision.user.reactivate','application.provision.user.activate'],'Reactivate');
