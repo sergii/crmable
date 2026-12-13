@@ -1,13 +1,10 @@
 name: Okta read-only smoke
 on:
-  push:
-    branches: [r3/okta-oauth-readonly]
-    paths: ['.github/workflows/okta-readonly.yml']
   workflow_dispatch:
 permissions: {}
 jobs:
   smoke:
-    if: github.repository == 'sergii/crmable' && (github.ref == 'refs/heads/r3/okta-oauth-readonly' || github.ref == 'refs/heads/main')
+    if: github.repository == 'sergii/crmable' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     timeout-minutes: 4
     steps:
