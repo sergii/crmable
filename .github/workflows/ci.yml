@@ -32,6 +32,7 @@ jobs:
           bundler: '4.0.20'
           bundler-cache: true
       - run: bin/rails db:migrate
+      - run: git diff --exit-code -- db/schema.rb
       - run: bin/rails zeitwerk:check
       - run: bin/rails test
       - uses: actions/upload-artifact@v4
