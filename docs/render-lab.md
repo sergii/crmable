@@ -54,7 +54,9 @@ See https://render.com/docs/free and docs/scim-acceptance.md.
 
 The first live Okta connection succeeded but user creation returned HTTP 400.
 For synthetic test data only, set CRMABLE_SCIM_DIAGNOSTICS=1 and redeploy to
-record known attribute names and JSON types for rejected POST /Users requests.
+record known attribute names and JSON types for rejected POST /Users and
+PUT /Users/{id} requests. The method category is recorded as create or replace;
+resource identifiers and raw request values are not emitted.
 Only bytes already read by the protocol are inspected, capped at 128 KiB.
 Unknown names are counted, values are never emitted, and the SCIM response
 is unchanged. Disable the flag and redeploy after collecting the failure shape.

@@ -48,15 +48,19 @@ run lambda { |env|
   end
 
   # No Rails session middleware or raw access logs.
-  capture = if render && ENV["CRMABLE_SCIM_DIAGNOSTICS"] == "1" &&
-      env["REQUEST_METHOD"] == "POST" && path == root + "/Users" && env["rack.input"]
+  diagnostic_operation = if env["REQUEST_METHOD"] == "POST" && path == root + "/Users"
+    :create
+  elsif env["REQUEST_METHOD"] == "PUT" && %r{\A/scim/v2/Users/[A-Za-z0-9_.~-]+\z}.match?(path)
+    :replace
+  end
+  capture = if render && ENV["CRMABLE_SCIM_DIAGNOSTICS"] == "1" && diagnostic_operation && env["rack.input"]
     ScimLabDiagnostics::Input.new(env["rack.input"])
   end
   forwarded = env.merge("SCRIPT_NAME" => root, "PATH_INFO" => path.delete_prefix(root))
   forwarded["rack.input"] = capture if capture
   status, headers, body = app.call(forwarded)
   if capture && status == 400
-    lock.synchronize { $stdout.puts(JSON.generate(ScimLabDiagnostics.record(capture, body))) }
+    lock.synchronize { $stdout.puts(JSON.generate(ScimLabDiagnostics.record(capture, body, operation: diagnostic_operation))) }
   end
   kind = case path.delete_prefix(root)
   when %r{\A/Users(?:/|\z)} then "Users"
