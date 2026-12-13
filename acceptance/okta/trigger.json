@@ -1,4 +1,4 @@
 {
-  "run_id": "r3-refactored-smoke-001",
-  "scenario": "read-only"
+  "run_id": "r3-independent-user-readback-001",
+  "scenario": "user-readback"
 }
