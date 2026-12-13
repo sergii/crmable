@@ -110,15 +110,20 @@ jobs:
                 const nextNonce=response.headers.get('dpop-nonce');
                 const body=await readJson(response);
                 if(!response.ok && nextNonce && response.status===401 && attempt<2){resourceNonce=nextNonce;continue;}
+                if(!response.ok){
+                  const code=body?.errorCode;
+                  const safeCode=typeof code==='string'&&/^E000[0-9]{4}$/.test(code)?code:safeError(body);
+                  console.log('Targeted request error: HTTP '+response.status+' '+safeCode);
+                }
                 return {status:response.status,body,hasNext:/rel="next"/.test(response.headers.get('link')||'')};
               }
               throw new Error('resource nonce rejected');
             }
             stage='synthetic user lookup';
-            const user=await get('/api/v1/users/'+encodeURIComponent('alice@crmable.app'));
+            const user=await get('/api/v1/users?'+new URLSearchParams({filter:'profile.login eq "alice@crmable.app"',limit:'2'}));
             console.log('Synthetic user lookup: HTTP '+user.status);
-            requireCondition(user.status===200 && user.body?.profile?.login==='alice@crmable.app' && /^00u[A-Za-z0-9]+$/.test(user.body.id));
-            const uid=user.body.id;
+            requireCondition(user.status===200 && Array.isArray(user.body) && user.body.length===1 && !user.hasNext && user.body[0]?.profile?.login==='alice@crmable.app' && /^00u[A-Za-z0-9]+$/.test(user.body[0].id));
+            const uid=user.body[0].id;
             const appId='0oa1awxpkupb7eYWr698';
             stage='synthetic app assignment';
             const assignment=await get('/api/v1/apps/'+appId+'/users/'+uid);
