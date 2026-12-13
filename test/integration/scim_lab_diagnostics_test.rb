@@ -14,6 +14,11 @@ class ScimLabDiagnosticsTest < ActiveSupport::TestCase
     assert_equal raw, input.read(ScimLabDiagnostics::MAX_BODY + 1)
     result = ScimLabDiagnostics.record(input, [JSON.generate("scimType" => "invalidValue", "detail" => secret)])
     assert_equal "invalidValue", result[:scim_type]
+    assert_equal "scim_create_rejected", result[:event]
+    replacement = ScimLabDiagnostics.record(input, [JSON.generate("scimType" => "invalidValue", "detail" => secret)], operation: :replace)
+    assert_equal "scim_replace_rejected", replacement[:event]
+    assert_equal result[:shape], replacement[:shape]
+    refute_includes JSON.generate(replacement), secret
     assert_equal "string", result[:shape][:fields]["userName"]
     assert_equal ["core_user", "other"], result[:shape][:fields]["schemas"]
     assert_equal 1, result[:shape][:unknown_fields]
