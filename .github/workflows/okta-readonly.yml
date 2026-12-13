@@ -78,8 +78,9 @@ jobs:
           const clientId = '0oa1ax1mky91ShGI9698';
           const tokenUrl = origin + '/oauth2/v1/token';
           const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
-          const mode = process.env.ACCEPTANCE_MODE || 'read-only';
+          const mode = process.env.ACCEPTANCE_MODE;
           if (!['read-only','preflight','profile-update'].includes(mode)) throw new Error('Invalid mode');
+          if (mode === 'profile-update' && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
           if (mode !== 'read-only') scopes.push('okta.users.manage');
           if (mode === 'preflight') scopes.push('okta.apps.manage');
           const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
