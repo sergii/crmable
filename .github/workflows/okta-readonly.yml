@@ -74,383 +74,402 @@ jobs:
         run: |
           node --input-type=module <<'JS'
           import { createPrivateKey, generateKeyPairSync, sign, createHash, randomUUID } from 'node:crypto';
-          const origin = 'https://integrator-9459477.okta.com';
-          const clientId = '0oa1ax1mky91ShGI9698';
-          const tokenUrl = origin + '/oauth2/v1/token';
-          const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
-          const mode = process.env.ACCEPTANCE_MODE;
-          if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle'].includes(mode)) throw new Error('Invalid mode');
-          if (['profile-update','app-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
-          if (mode === 'profile-update' || mode === 'preflight') scopes.push('okta.users.manage');
-          if (mode === 'preflight' || mode === 'app-lifecycle') scopes.push('okta.apps.manage');
-          const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
-          const now = () => Math.floor(Date.now() / 1000);
-          let stage = 'secret';
-          function requireCondition(condition) {
-            if (!condition) throw new Error('check failed');
-          }
-          function jwt(header, payload, key) {
-            const data = enc(header) + '.' + enc(payload);
-            const hash = {RS256:'sha256', RS384:'sha384', RS512:'sha512', ES256:'sha256', ES384:'sha384', ES512:'sha512'}[header.alg];
-            requireCondition(hash);
-            const signature = sign(hash, Buffer.from(data), header.alg.startsWith('ES') ? {key, dsaEncoding:'ieee-p1363'} : key);
-            return data + '.' + signature.toString('base64url');
-          }
-          const knownErrors = ['invalid_client','invalid_grant','invalid_scope','invalid_request','unauthorized_client','use_dpop_nonce','invalid_dpop_proof','access_denied'];
-          function safeError(body) {
-            return knownErrors.includes(body?.error) ? body.error : 'other';
-          }
-          async function readJson(response) {
-            try { return await response.json(); } catch { return null; }
-          }
-          try {
-            requireCondition(process.env.OKTA_PRIVATE_JWK);
-            console.log('Secret configured: PASS');
-            stage = 'JWK validation';
-            const raw = JSON.parse(process.env.OKTA_PRIVATE_JWK);
-            const jwk = Array.isArray(raw.keys) && raw.keys.length === 1 ? raw.keys[0] : raw;
-            requireCondition(typeof jwk.kid === 'string' && jwk.kid.length > 0 && typeof jwk.d === 'string');
-            const alg = jwk.alg || (jwk.kty === 'RSA' ? 'RS256' : { 'P-256':'ES256', 'P-384':'ES384', 'P-521':'ES512' }[jwk.crv]);
-            requireCondition((jwk.kty === 'RSA' && ['RS256','RS384','RS512'].includes(alg)) || (jwk.kty === 'EC' && ['ES256','ES384','ES512'].includes(alg)));
-            const clientKey = createPrivateKey({key:jwk,format:'jwk'});
-            delete process.env.OKTA_PRIVATE_JWK;
-            console.log('Private signing JWK: PASS');
-            stage = 'DPoP key generation';
-            const {privateKey: proofKey, publicKey} = generateKeyPairSync('rsa',{modulusLength:2048});
-            const proofJwk = publicKey.export({format:'jwk'});
-            function proof(method, url, nonce, token) {
-              const uri = new URL(url);
-              const payload = {htm:method,htu:uri.origin+uri.pathname,iat:now(),jti:randomUUID()};
-              if (nonce) payload.nonce = nonce;
-              if (token) payload.ath = createHash('sha256').update(token).digest('base64url');
-              return jwt({typ:'dpop+jwt',alg:'RS256',jwk:proofJwk},payload,proofKey);
-            }
-            stage = 'OAuth token';
-            let nonce, tokenBody;
-            for (let attempt=0; attempt<3; attempt++) {
-              const assertion = jwt({alg,kid:jwk.kid,typ:'JWT'},{iss:clientId,sub:clientId,aud:tokenUrl,iat:now(),exp:now()+120,jti:randomUUID()},clientKey);
-              const response = await fetch(tokenUrl,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
-                headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json','DPoP':proof('POST',tokenUrl,nonce)},
-                body:new URLSearchParams({grant_type:'client_credentials',client_assertion_type:'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',client_assertion:assertion,scope:scopes.join(' ')})});
-              const body = await readJson(response);
-              if (response.ok) { tokenBody=body; break; }
-              const nextNonce = response.headers.get('dpop-nonce');
-              if (nextNonce && (body?.error === 'use_dpop_nonce' || response.status === 400 || response.status === 401) && attempt<2) {
-                nonce=nextNonce; console.log('DPoP nonce challenge: received'); continue;
-              }
-              console.log('OAuth token: HTTP '+response.status+' '+safeError(body)); throw new Error('token rejected');
-            }
-            requireCondition(tokenBody && typeof tokenBody.access_token === 'string');
-            requireCondition(String(tokenBody.token_type).toLowerCase() === 'dpop');
-            const actualScopes = new Set(String(tokenBody.scope || '').split(/\s+/));
-            requireCondition(scopes.every(scope => actualScopes.has(scope)) && actualScopes.size === scopes.length);
-            console.log('OAuth token: PASS (DPoP, exact requested scopes: '+scopes.length+')');
-            const token=tokenBody.access_token;
-            let failed=false;
-            for (const [label,path] of [['Users','/api/v1/users?limit=10'],['Groups','/api/v1/groups?limit=10'],['Applications','/api/v1/apps?limit=10'],['System Logs','/api/v1/logs?limit=1']]) {
-              stage=label;
-              const url=origin+path;
-              let resourceNonce;
-              for(let attempt=0;attempt<2;attempt++){
-                const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(15000),headers:{Accept:'application/json',Authorization:'DPoP '+token,DPoP:proof('GET',url,resourceNonce,token)}});
-                const nextNonce=response.headers.get('dpop-nonce');
-                const body=await readJson(response);
-                if(!response.ok && nextNonce && response.status===401 && attempt===0){resourceNonce=nextNonce;continue;}
-                const ok=response.ok&&Array.isArray(body);
-                console.log(label+': HTTP '+response.status+' '+(ok?'PASS':'FAIL'));
-                if(ok&&label==='Users')console.log('Alice present in returned page: '+(body.some(user=>user.profile?.login==='alice@crmable.app')?'yes':'no'));
-                failed ||= !ok;
-                break;
-              }
-            }
-            stage='read-only checks';
-            requireCondition(!failed);
+          import { pathToFileURL } from 'node:url';
 
-            // Inspect only the synthetic acceptance user's assignment.
-            async function get(path) { return api('GET',path); }
-            async function api(method,path,payload,etag) {
-              const url=origin+path;
-              let resourceNonce;
-              for(let attempt=0;attempt<3;attempt++){
-                const headers={Accept:'application/json',Authorization:'DPoP '+token,DPoP:proof(method,url,resourceNonce,token)};
-                if(payload)headers['Content-Type']='application/json';
-                if(etag)headers['If-Match']=etag;
-                const response=await fetch(url,{method,redirect:'error',signal:AbortSignal.timeout(15000),headers,...(payload?{body:JSON.stringify(payload)}:{})});
-                const nextNonce=response.headers.get('dpop-nonce');
-                const body=await readJson(response);
-                const nonceChallenge=body?.error==='use_dpop_nonce'||/\buse_dpop_nonce\b/.test(response.headers.get('www-authenticate')||'');
-                if(!response.ok && nextNonce && attempt<2 && ((method==='GET'&&response.status===401)||nonceChallenge)){resourceNonce=nextNonce;continue;}
-                if(!response.ok){
-                  const code=body?.errorCode;
-                  const safeCode=typeof code==='string'&&/^E000[0-9]{4}$/.test(code)?code:safeError(body);
-                  console.log('Targeted request error: HTTP '+response.status+' '+safeCode);
+          // Pure acceptance checks. Importing this module performs no requests.
+          export function boundedRestoreProfile(snapshot) {
+            const profileObject=Boolean(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot));
+            const entries=profileObject?Object.entries(snapshot):[];
+            const safeKey=k=>/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(k)&&!/password|secret|token|credential|private.?key|api.?key|authorization|authentication|session|recovery|otp|pinCode|constructor|prototype/i.test(k);
+            const safeValue=v=>v===null||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v))||(typeof v==='string'&&Buffer.byteLength(v,'utf8')<=2048&&!/[\u0000-\u001f\u007f]/.test(v));
+            const restorable=profileObject&&entries.length<=64&&Buffer.byteLength(JSON.stringify(snapshot),'utf8')<=16384&&entries.every(([k,v])=>safeKey(k)&&safeValue(v));
+            return restorable?Object.fromEntries(entries.filter(([,v])=>v!==null)):null;
+          }
+
+          export const sameProfile=(a,b)=>a&&b&&Object.keys(a).length===Object.keys(b).length&&Object.entries(a).every(([k,v])=>Object.hasOwn(b,k)&&b[k]===v);
+
+          export function matchingEvents(events,{types,uid,appId,since,seen}) {
+            return events.filter(e=>types.includes(e.eventType)&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId)&&Date.parse(e.published)>=Date.parse(since)&&typeof e.uuid==='string'&&!seen.has(e.uuid));
+          }
+
+          export async function run() {
+            const origin = 'https://integrator-9459477.okta.com';
+            const clientId = '0oa1ax1mky91ShGI9698';
+            const tokenUrl = origin + '/oauth2/v1/token';
+            const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
+            const mode = process.env.ACCEPTANCE_MODE;
+            if (!['read-only','preflight','profile-update','app-lifecycle-preflight','app-lifecycle'].includes(mode)) throw new Error('Invalid mode');
+            if (['profile-update','app-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+            if (mode === 'profile-update' || mode === 'preflight') scopes.push('okta.users.manage');
+            if (mode === 'preflight' || mode === 'app-lifecycle') scopes.push('okta.apps.manage');
+            const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
+            const now = () => Math.floor(Date.now() / 1000);
+            let stage = 'secret';
+            function requireCondition(condition) {
+              if (!condition) throw new Error('check failed');
+            }
+            function jwt(header, payload, key) {
+              const data = enc(header) + '.' + enc(payload);
+              const hash = {RS256:'sha256', RS384:'sha384', RS512:'sha512', ES256:'sha256', ES384:'sha384', ES512:'sha512'}[header.alg];
+              requireCondition(hash);
+              const signature = sign(hash, Buffer.from(data), header.alg.startsWith('ES') ? {key, dsaEncoding:'ieee-p1363'} : key);
+              return data + '.' + signature.toString('base64url');
+            }
+            const knownErrors = ['invalid_client','invalid_grant','invalid_scope','invalid_request','unauthorized_client','use_dpop_nonce','invalid_dpop_proof','access_denied'];
+            function safeError(body) {
+              return knownErrors.includes(body?.error) ? body.error : 'other';
+            }
+            async function readJson(response) {
+              try { return await response.json(); } catch { return null; }
+            }
+            try {
+              requireCondition(process.env.OKTA_PRIVATE_JWK);
+              console.log('Secret configured: PASS');
+              stage = 'JWK validation';
+              const raw = JSON.parse(process.env.OKTA_PRIVATE_JWK);
+              const jwk = Array.isArray(raw.keys) && raw.keys.length === 1 ? raw.keys[0] : raw;
+              requireCondition(typeof jwk.kid === 'string' && jwk.kid.length > 0 && typeof jwk.d === 'string');
+              const alg = jwk.alg || (jwk.kty === 'RSA' ? 'RS256' : { 'P-256':'ES256', 'P-384':'ES384', 'P-521':'ES512' }[jwk.crv]);
+              requireCondition((jwk.kty === 'RSA' && ['RS256','RS384','RS512'].includes(alg)) || (jwk.kty === 'EC' && ['ES256','ES384','ES512'].includes(alg)));
+              const clientKey = createPrivateKey({key:jwk,format:'jwk'});
+              delete process.env.OKTA_PRIVATE_JWK;
+              console.log('Private signing JWK: PASS');
+              stage = 'DPoP key generation';
+              const {privateKey: proofKey, publicKey} = generateKeyPairSync('rsa',{modulusLength:2048});
+              const proofJwk = publicKey.export({format:'jwk'});
+              function proof(method, url, nonce, token) {
+                const uri = new URL(url);
+                const payload = {htm:method,htu:uri.origin+uri.pathname,iat:now(),jti:randomUUID()};
+                if (nonce) payload.nonce = nonce;
+                if (token) payload.ath = createHash('sha256').update(token).digest('base64url');
+                return jwt({typ:'dpop+jwt',alg:'RS256',jwk:proofJwk},payload,proofKey);
+              }
+              stage = 'OAuth token';
+              let nonce, tokenBody;
+              for (let attempt=0; attempt<3; attempt++) {
+                const assertion = jwt({alg,kid:jwk.kid,typ:'JWT'},{iss:clientId,sub:clientId,aud:tokenUrl,iat:now(),exp:now()+120,jti:randomUUID()},clientKey);
+                const response = await fetch(tokenUrl,{method:'POST',redirect:'error',signal:AbortSignal.timeout(15000),
+                  headers:{'Content-Type':'application/x-www-form-urlencoded','Accept':'application/json','DPoP':proof('POST',tokenUrl,nonce)},
+                  body:new URLSearchParams({grant_type:'client_credentials',client_assertion_type:'urn:ietf:params:oauth:client-assertion-type:jwt-bearer',client_assertion:assertion,scope:scopes.join(' ')})});
+                const body = await readJson(response);
+                if (response.ok) { tokenBody=body; break; }
+                const nextNonce = response.headers.get('dpop-nonce');
+                if (nextNonce && (body?.error === 'use_dpop_nonce' || response.status === 400 || response.status === 401) && attempt<2) {
+                  nonce=nextNonce; console.log('DPoP nonce challenge: received'); continue;
                 }
-                return {status:response.status,body,etag:response.headers.get('etag'),hasNext:/rel="next"/.test(response.headers.get('link')||'')};
+                console.log('OAuth token: HTTP '+response.status+' '+safeError(body)); throw new Error('token rejected');
               }
-              throw new Error('resource nonce rejected');
-            }
-            stage='synthetic user lookup';
-            const user=await get('/api/v1/users?'+new URLSearchParams({filter:'profile.login eq "alice@crmable.app"',limit:'2'}));
-            console.log('Synthetic user lookup: HTTP '+user.status);
-            requireCondition(user.status===200 && Array.isArray(user.body) && user.body.length===1 && !user.hasNext && user.body[0]?.profile?.login==='alice@crmable.app' && /^00u[A-Za-z0-9]+$/.test(user.body[0].id));
-            const uid=user.body[0].id;
-            const appId='0oa1awxpkupb7eYWr698';
-            stage='synthetic app assignment';
-            const assignment=await get('/api/v1/apps/'+appId+'/users/'+uid);
-            console.log('Synthetic app assignment: HTTP '+assignment.status);
-            if(assignment.status===200){
-              const a=assignment.body;
-              const statuses=['ACTIVE','INACTIVE','PROVISIONED','DEPROVISIONED','STAGED','SUSPENDED','PASSWORD_EXPIRED','RECOVERY','LOCKED_OUT'];
-              const syncStates=['SYNCHRONIZED','UNSYNCHRONIZED','OUT_OF_SYNC','SYNCING','NOT_SYNCHRONIZED','ERROR'];
-              console.log('Assignment status: '+(statuses.includes(a?.status)?a.status:'unknown'));
-              console.log('Assignment sync state: '+(syncStates.includes(a?.syncState)?a.syncState:'unknown'));
-              console.log('Assignment downstream identifier present: '+(typeof a?.externalId==='string'&&a.externalId.length>0?'yes':'no'));
-            }
-            stage='synthetic provisioning history';
-            const eventTypes=['application.provision.user.push','application.provision.user.push_profile','application.provision.user.deactivate','application.provision.user.reactivate','application.provision.user.activate','application.provision.user.deprovision','application.provision.user.verify_exists','application.provision.user.sync'];
-            const since=new Date(Date.now()-24*60*60*1000).toISOString();
-            const until=new Date().toISOString();
-            const filter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and ('+eventTypes.map(t=>'eventType eq "'+t+'"').join(' or ')+')';
-            const history=await get('/api/v1/logs?'+new URLSearchParams({since,until,filter,limit:'100',sortOrder:'DESCENDING'}));
-            console.log('Provisioning history: HTTP '+history.status);
-            requireCondition(history.status===200&&Array.isArray(history.body));
-            const outcomes=['SUCCESS','FAILURE','SKIPPED','ALLOW','DENY','UNKNOWN'];
-            const events=history.body.filter(e=>eventTypes.includes(e.eventType)&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId));
-            for(const event of events){
-              const date=Date.parse(event.published);
-              if(!Number.isFinite(date))continue;
-              console.log('Provisioning event: '+new Date(date).toISOString()+' '+event.eventType+' '+(outcomes.includes(event.outcome?.result)?event.outcome.result:'UNKNOWN'));
-            }
-            console.log('Provisioning evidence page truncated: '+(history.hasNext?'yes':'no'));
-            console.log('Matching provisioning events: '+events.length);
-            requireCondition(assignment.status===200);
+              requireCondition(tokenBody && typeof tokenBody.access_token === 'string');
+              requireCondition(String(tokenBody.token_type).toLowerCase() === 'dpop');
+              const actualScopes = new Set(String(tokenBody.scope || '').split(/\s+/));
+              requireCondition(scopes.every(scope => actualScopes.has(scope)) && actualScopes.size === scopes.length);
+              console.log('OAuth token: PASS (DPoP, exact requested scopes: '+scopes.length+')');
+              const token=tokenBody.access_token;
+              let failed=false;
+              for (const [label,path] of [['Users','/api/v1/users?limit=10'],['Groups','/api/v1/groups?limit=10'],['Applications','/api/v1/apps?limit=10'],['System Logs','/api/v1/logs?limit=1']]) {
+                stage=label;
+                const url=origin+path;
+                let resourceNonce;
+                for(let attempt=0;attempt<2;attempt++){
+                  const response=await fetch(url,{redirect:'error',signal:AbortSignal.timeout(15000),headers:{Accept:'application/json',Authorization:'DPoP '+token,DPoP:proof('GET',url,resourceNonce,token)}});
+                  const nextNonce=response.headers.get('dpop-nonce');
+                  const body=await readJson(response);
+                  if(!response.ok && nextNonce && response.status===401 && attempt===0){resourceNonce=nextNonce;continue;}
+                  const ok=response.ok&&Array.isArray(body);
+                  console.log(label+': HTTP '+response.status+' '+(ok?'PASS':'FAIL'));
+                  if(ok&&label==='Users')console.log('Alice present in returned page: '+(body.some(user=>user.profile?.login==='alice@crmable.app')?'yes':'no'));
+                  failed ||= !ok;
+                  break;
+                }
+              }
+              stage='read-only checks';
+              requireCondition(!failed);
 
-            if(mode!=='read-only'){
-              stage='isolated target preflight';
-              requireCondition(assignment.body?.status==='PROVISIONED'&&assignment.body?.syncState==='SYNCHRONIZED'&&typeof assignment.body.externalId==='string'&&assignment.body.externalId.length>0);
-              const groups=await get('/api/v1/users/'+uid+'/groups');
-              requireCondition(groups.status===200&&Array.isArray(groups.body)&&!groups.hasNext);
-              const matches=groups.body.filter(g=>g.profile?.name==='Scimable Acceptance Users'&&g.type==='OKTA_GROUP'&&/^00g[A-Za-z0-9]+$/.test(g.id));
-              requireCondition(matches.length===1);
-              const members=await get('/api/v1/groups/'+matches[0].id+'/users?limit=2');
-              requireCondition(members.status===200&&Array.isArray(members.body)&&!members.hasNext&&members.body.length===1&&members.body[0].id===uid);
-              const app=await get('/api/v1/apps/'+appId);
-              requireCondition(app.status===200&&app.body?.id===appId&&app.body.label==='SCIM 2.0 Test App (Header Auth)');
-              const path='/api/v1/users/'+uid;
-              const current=await get(path);
-              requireCondition(current.status===200&&current.body?.id===uid&&current.body.profile?.login==='alice@crmable.app'&&current.body.profile.firstName==='Alice'&&typeof current.etag==='string'&&current.etag.length>0);
-              console.log('Isolated synthetic target and ETag: PASS');
-              console.log('Requested management scope grant: PASS (role enforcement not proven)');
-              if(mode==='profile-update'){
-                stage='profile-update readiness';
-                requireCondition(Array.isArray(app.body.features)&&app.body.features.includes('PUSH_PROFILE_UPDATES'));
-                const original='Alice';
-                const temporary='AliceR3Test';
-                const externalId=assignment.body.externalId;
-                const eventFilter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and eventType eq "application.provision.user.push_profile"';
-                const seen=new Set();
-                async function waitPush(since,label){
-                  const deadline=Date.now()+60000;
-                  while(Date.now()<deadline){
-                    const result=await get('/api/v1/logs?'+new URLSearchParams({since,until:new Date().toISOString(),filter:eventFilter,limit:'100',sortOrder:'DESCENDING'}));
-                    requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
-                    const events=result.body.filter(e=>e.eventType==='application.provision.user.push_profile'&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId)&&Date.parse(e.published)>=Date.parse(since)&&typeof e.uuid==='string'&&!seen.has(e.uuid));
-                    if(events.some(e=>e.outcome?.result==='FAILURE'))throw new Error('provider push failure');
-                    const success=events.find(e=>e.outcome?.result==='SUCCESS');
-                    if(success){seen.add(success.uuid);console.log(label+' provider push: SUCCESS');return;}
-                    await new Promise(resolve=>setTimeout(resolve,3000));
+              // Inspect only the synthetic acceptance user's assignment.
+              async function get(path) { return api('GET',path); }
+              async function api(method,path,payload,etag) {
+                const url=origin+path;
+                let resourceNonce;
+                for(let attempt=0;attempt<3;attempt++){
+                  const headers={Accept:'application/json',Authorization:'DPoP '+token,DPoP:proof(method,url,resourceNonce,token)};
+                  if(payload)headers['Content-Type']='application/json';
+                  if(etag)headers['If-Match']=etag;
+                  const response=await fetch(url,{method,redirect:'error',signal:AbortSignal.timeout(15000),headers,...(payload?{body:JSON.stringify(payload)}:{})});
+                  const nextNonce=response.headers.get('dpop-nonce');
+                  const body=await readJson(response);
+                  const nonceChallenge=body?.error==='use_dpop_nonce'||/\buse_dpop_nonce\b/.test(response.headers.get('www-authenticate')||'');
+                  if(!response.ok && nextNonce && attempt<2 && ((method==='GET'&&response.status===401)||nonceChallenge)){resourceNonce=nextNonce;continue;}
+                  if(!response.ok){
+                    const code=body?.errorCode;
+                    const safeCode=typeof code==='string'&&/^E000[0-9]{4}$/.test(code)?code:safeError(body);
+                    console.log('Targeted request error: HTTP '+response.status+' '+safeCode);
                   }
-                  throw new Error('provider push not observed');
+                  return {status:response.status,body,etag:response.headers.get('etag'),hasNext:/rel="next"/.test(response.headers.get('link')||'')};
                 }
-                let attempted=false;
-                try {
-                  stage='synthetic profile update';
-                  const started=new Date().toISOString();
-                  attempted=true;
-                  const changed=await api('POST',path,{profile:{firstName:temporary}},current.etag);
-                  requireCondition(changed.status===200&&changed.body?.id===uid&&changed.body.profile?.firstName===temporary);
-                  console.log('Synthetic profile update: HTTP 200');
-                  await waitPush(started,'Update');
-                  const after=await get('/api/v1/apps/'+appId+'/users/'+uid);
-                  requireCondition(after.status===200&&after.body?.externalId===externalId&&after.body.syncState==='SYNCHRONIZED');
-                  console.log('Assignment identifier preserved: PASS');
-                } finally {
-                  if(attempted){
-                    stage='restore synthetic profile';
-                    const latest=await get(path);
-                    requireCondition(latest.status===200&&latest.body?.id===uid&&latest.body.profile?.login==='alice@crmable.app');
-                    if(latest.body.profile.firstName===temporary){
-                      requireCondition(typeof latest.etag==='string'&&latest.etag.length>0);
-                      const started=new Date().toISOString();
-                      const restored=await api('POST',path,{profile:{firstName:original}},latest.etag);
-                      requireCondition(restored.status===200&&restored.body?.profile?.firstName===original);
-                      console.log('Synthetic profile restored: HTTP 200');
-                      await waitPush(started,'Restore');
-                    }else{
-                      requireCondition(latest.body.profile.firstName===original);
-                      console.log('Original profile still present');
+                throw new Error('resource nonce rejected');
+              }
+              stage='synthetic user lookup';
+              const user=await get('/api/v1/users?'+new URLSearchParams({filter:'profile.login eq "alice@crmable.app"',limit:'2'}));
+              console.log('Synthetic user lookup: HTTP '+user.status);
+              requireCondition(user.status===200 && Array.isArray(user.body) && user.body.length===1 && !user.hasNext && user.body[0]?.profile?.login==='alice@crmable.app' && /^00u[A-Za-z0-9]+$/.test(user.body[0].id));
+              const uid=user.body[0].id;
+              const appId='0oa1awxpkupb7eYWr698';
+              stage='synthetic app assignment';
+              const assignment=await get('/api/v1/apps/'+appId+'/users/'+uid);
+              console.log('Synthetic app assignment: HTTP '+assignment.status);
+              if(assignment.status===200){
+                const a=assignment.body;
+                const statuses=['ACTIVE','INACTIVE','PROVISIONED','DEPROVISIONED','STAGED','SUSPENDED','PASSWORD_EXPIRED','RECOVERY','LOCKED_OUT'];
+                const syncStates=['SYNCHRONIZED','UNSYNCHRONIZED','OUT_OF_SYNC','SYNCING','NOT_SYNCHRONIZED','ERROR'];
+                console.log('Assignment status: '+(statuses.includes(a?.status)?a.status:'unknown'));
+                console.log('Assignment sync state: '+(syncStates.includes(a?.syncState)?a.syncState:'unknown'));
+                console.log('Assignment downstream identifier present: '+(typeof a?.externalId==='string'&&a.externalId.length>0?'yes':'no'));
+              }
+              stage='synthetic provisioning history';
+              const eventTypes=['application.provision.user.push','application.provision.user.push_profile','application.provision.user.deactivate','application.provision.user.reactivate','application.provision.user.activate','application.provision.user.deprovision','application.provision.user.verify_exists','application.provision.user.sync'];
+              const since=new Date(Date.now()-24*60*60*1000).toISOString();
+              const until=new Date().toISOString();
+              const filter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and ('+eventTypes.map(t=>'eventType eq "'+t+'"').join(' or ')+')';
+              const history=await get('/api/v1/logs?'+new URLSearchParams({since,until,filter,limit:'100',sortOrder:'DESCENDING'}));
+              console.log('Provisioning history: HTTP '+history.status);
+              requireCondition(history.status===200&&Array.isArray(history.body));
+              const outcomes=['SUCCESS','FAILURE','SKIPPED','ALLOW','DENY','UNKNOWN'];
+              const events=history.body.filter(e=>eventTypes.includes(e.eventType)&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId));
+              for(const event of events){
+                const date=Date.parse(event.published);
+                if(!Number.isFinite(date))continue;
+                console.log('Provisioning event: '+new Date(date).toISOString()+' '+event.eventType+' '+(outcomes.includes(event.outcome?.result)?event.outcome.result:'UNKNOWN'));
+              }
+              console.log('Provisioning evidence page truncated: '+(history.hasNext?'yes':'no'));
+              console.log('Matching provisioning events: '+events.length);
+              requireCondition(assignment.status===200);
+
+              if(mode!=='read-only'){
+                stage='isolated target preflight';
+                requireCondition(assignment.body?.status==='PROVISIONED'&&assignment.body?.syncState==='SYNCHRONIZED'&&typeof assignment.body.externalId==='string'&&assignment.body.externalId.length>0);
+                const groups=await get('/api/v1/users/'+uid+'/groups');
+                requireCondition(groups.status===200&&Array.isArray(groups.body)&&!groups.hasNext);
+                const matches=groups.body.filter(g=>g.profile?.name==='Scimable Acceptance Users'&&g.type==='OKTA_GROUP'&&/^00g[A-Za-z0-9]+$/.test(g.id));
+                requireCondition(matches.length===1);
+                const members=await get('/api/v1/groups/'+matches[0].id+'/users?limit=2');
+                requireCondition(members.status===200&&Array.isArray(members.body)&&!members.hasNext&&members.body.length===1&&members.body[0].id===uid);
+                const app=await get('/api/v1/apps/'+appId);
+                requireCondition(app.status===200&&app.body?.id===appId&&app.body.label==='SCIM 2.0 Test App (Header Auth)');
+                const path='/api/v1/users/'+uid;
+                const current=await get(path);
+                requireCondition(current.status===200&&current.body?.id===uid&&current.body.profile?.login==='alice@crmable.app'&&current.body.profile.firstName==='Alice'&&typeof current.etag==='string'&&current.etag.length>0);
+                console.log('Isolated synthetic target and ETag: PASS');
+                console.log('Requested management scope grant: PASS (role enforcement not proven)');
+                if(mode==='profile-update'){
+                  stage='profile-update readiness';
+                  requireCondition(Array.isArray(app.body.features)&&app.body.features.includes('PUSH_PROFILE_UPDATES'));
+                  const original='Alice';
+                  const temporary='AliceR3Test';
+                  const externalId=assignment.body.externalId;
+                  const eventFilter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and eventType eq "application.provision.user.push_profile"';
+                  const seen=new Set();
+                  async function waitPush(since,label){
+                    const deadline=Date.now()+60000;
+                    while(Date.now()<deadline){
+                      const result=await get('/api/v1/logs?'+new URLSearchParams({since,until:new Date().toISOString(),filter:eventFilter,limit:'100',sortOrder:'DESCENDING'}));
+                      requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
+                      const events=matchingEvents(result.body,{types:['application.provision.user.push_profile'],uid,appId,since,seen});
+                      if(events.some(e=>e.outcome?.result==='FAILURE'))throw new Error('provider push failure');
+                      const success=events.find(e=>e.outcome?.result==='SUCCESS');
+                      if(success){seen.add(success.uuid);console.log(label+' provider push: SUCCESS');return;}
+                      await new Promise(resolve=>setTimeout(resolve,3000));
                     }
-                    const final=await get(path);
-                    requireCondition(final.status===200&&final.body?.profile?.firstName===original);
-                    console.log('Original firstName read-back: PASS');
+                    throw new Error('provider push not observed');
                   }
-                }
-                console.log('Profile lifecycle provider evidence: PASS');
-              }else if(['app-lifecycle','app-lifecycle-preflight'].includes(mode)){
-                // Exercise app-local deprovisioning, not org user deactivation.
-                stage='app lifecycle readiness';
-                const original=assignment.body;
-                const features=Array.isArray(app.body.features)?app.body.features:[];
-                const readiness={
-                  directAssignment: original.id===uid&&original.scope==='USER',
-                  stableOrgUser: current.body.status!=='DEPROVISIONED'&&!current.body.transitioningToStatus,
-                  createEnabled: features.includes('PUSH_NEW_USERS'),
-                  deactivateEnabled: features.includes('PUSH_USER_DEACTIVATION'),
-                  reactivateFeatureAdvertised: features.includes('REACTIVATE_USERS'),
-                  noDestructiveFeature: !features.some(feature=>/GRANULAR|DELETE_USER|USER_DELETION/i.test(feature))
-                };
-                const login='alice@crmable.app';
-                readiness.expectedUsername=original.credentials?.userName===login;
-                readiness.noPasswordValue=!original.credentials?.password?.value;
-                readiness.noPasswordFeature=!features.some(feature=>/PASSWORD/.test(feature)&&feature!=='PUSH_NEW_USERS_WITHOUT_PASSWORD');
-                const snapshot=original.profile;
-                readiness.profileObject=Boolean(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot));
-                // Preserve app-specific profile values; mappings alone are not a backup.
-                const u=current.body.profile;
-                const mapped={
-                  userName:login,username:login,login,email:u.email,firstName:u.firstName,givenName:u.firstName,
-                  lastName:u.lastName,familyName:u.lastName,displayName:u.displayName||[u.firstName,u.lastName].filter(Boolean).join(' '),
-                  locale:u.locale||'en_US'
-                };
-                readiness.mappedProfileOnly=readiness.profileObject&&Object.entries(snapshot).every(([k,v])=>v===null||(Object.hasOwn(mapped,k)&&typeof v==='string'&&v===mapped[k]));
-                // Okta assign API applies mappings before explicitly supplied profile values.
-                // Restore only a bounded scalar profile from the same app and user; never credentials.
-                const entries=readiness.profileObject?Object.entries(snapshot):[];
-                const safeKey=k=>/^[A-Za-z][A-Za-z0-9_.-]{0,63}$/.test(k)&&!/password|secret|token|credential|private.?key|api.?key|authorization|authentication|session|recovery|otp|pinCode|constructor|prototype/i.test(k);
-                const safeValue=v=>v===null||typeof v==='boolean'||(typeof v==='number'&&Number.isFinite(v))||(typeof v==='string'&&Buffer.byteLength(v,'utf8')<=2048&&!/[\u0000-\u001f\u007f]/.test(v));
-                readiness.restorableProfile=readiness.profileObject&&entries.length<=64&&Buffer.byteLength(JSON.stringify(snapshot),'utf8')<=16384&&entries.every(([k,v])=>safeKey(k)&&safeValue(v));
-                const restoreProfile=readiness.restorableProfile?Object.fromEntries(entries.filter(([,v])=>v!==null)):null;
-                if(mode==='app-lifecycle-preflight'&&readiness.profileObject){
-                  // Only fixed schema labels and types, never raw values or unknown keys.
-                  const known=['userName','username','login','email','firstName','givenName','lastName','familyName','displayName','locale','externalId','active','emails','groups','name','middleName','honorificPrefix','honorificSuffix','preferredLanguage','timezone','userType','title','department','organization','division','employeeNumber','costCenter','manager','nickName','profileUrl','phoneNumbers','addresses'];
-                  const kind=v=>v===null?'null':Array.isArray(v)?'array':typeof v;
-                  let unknown=0;
-                  for(const [key,value] of Object.entries(snapshot)){
-                    if(!known.includes(key)){unknown++;continue;}
-                    const matches=value===null?'null':!Object.hasOwn(mapped,key)?'not-mapped':value===mapped[key]?'equal':'different';
-                    console.log('Assignment field '+key+': '+kind(value)+' '+matches);
-                  }
-                  console.log('Assignment unknown field count: '+unknown);
-                }
-                for(const [check,ok] of Object.entries(readiness))console.log('Lifecycle readiness '+check+': '+(ok?'PASS':'FAIL'));
-                const ready=Object.entries(readiness).every(([check,ok])=>['reactivateFeatureAdvertised','mappedProfileOnly'].includes(check)||ok);
-                requireCondition(ready);
-                if(mode==='app-lifecycle-preflight'){
-                  console.log('Lifecycle preflight: PASS (no mutations)');
-                }else{
-                const appPath='/api/v1/apps/'+appId+'/users';
-                const assignedPath=appPath+'/'+uid;
-                const originalId=original.externalId;
-                const seen=new Set();
-                const sameProfile=(a,b)=>a&&b&&Object.keys(a).length===Object.keys(b).length&&Object.entries(a).every(([k,v])=>Object.hasOwn(b,k)&&b[k]===v);
-                async function waitLifecycle(since,types,label,timeoutMs=90000){
-                  const filter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and ('+types.map(t=>'eventType eq "'+t+'"').join(' or ')+')';
-                  const deadline=Date.now()+timeoutMs;
-                  while(Date.now()<deadline){
-                    const result=await get('/api/v1/logs?'+new URLSearchParams({since,until:new Date().toISOString(),filter,limit:'100',sortOrder:'DESCENDING'}));
-                    requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
-                    const events=result.body.filter(e=>types.includes(e.eventType)&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId)&&Date.parse(e.published)>=Date.parse(since)&&typeof e.uuid==='string'&&!seen.has(e.uuid));
-                    if(events.some(e=>e.outcome?.result==='FAILURE'))throw new Error('provider lifecycle failure');
-                    const success=events.find(e=>e.outcome?.result==='SUCCESS');
-                    if(success){seen.add(success.uuid);console.log(label+' provider push: SUCCESS ('+success.eventType+')');return;}
-                    await new Promise(resolve=>setTimeout(resolve,3000));
-                  }
-                  throw new Error('provider lifecycle push not observed');
-                }
-                async function waitAssignment(absent){
-                  const deadline=Date.now()+60000;
-                  while(Date.now()<deadline){
-                    const r=await get(assignedPath);
-                    if(absent&&r.status===404)return r;
-                    if(!absent&&r.status===200&&r.body?.id===uid&&r.body.status==='PROVISIONED'&&r.body.syncState==='SYNCHRONIZED'&&typeof r.body.externalId==='string'&&r.body.externalId.length>0)return r;
-                    requireCondition(r.status===200||r.status===404);
-                    await new Promise(resolve=>setTimeout(resolve,3000));
-                  }
-                  throw new Error('assignment transition not confirmed');
-                }
-                console.log('Direct synthetic assignment and restorable profile: PASS');
-                // Wake the fixed disposable downstream service before any mutation.
-                // No Okta token or customer data is sent to this health endpoint.
-                stage='downstream readiness';
-                const warmDeadline=Date.now()+90000;
-                let warm=false;
-                while(Date.now()<warmDeadline){
+                  let attempted=false;
                   try {
-                    const health=await fetch('https://scim.crmable.app/up',{redirect:'error',signal:AbortSignal.timeout(15000)});
-                    if(health.status===200){await health.body?.cancel();warm=true;break;}
-                    await health.body?.cancel();
-                  }catch{/* Retry only the unauthenticated health check. */}
-                  await new Promise(resolve=>setTimeout(resolve,3000));
-                }
-                requireCondition(warm);
-                console.log('Downstream health: PASS');
-                let attempted=false, removalAccepted=false;
-                try {
-                  stage='synthetic app unassignment';
-                  const started=new Date().toISOString();
-                  attempted=true;
-                  const removed=await api('DELETE',assignedPath+'?sendEmail=false');
-                  requireCondition(removed.status===204);
-                  removalAccepted=true;
-                  console.log('Synthetic app unassignment: HTTP 204');
-                  await waitLifecycle(started,['application.provision.user.deactivate'],'Deactivate',180000);
-                  await waitAssignment(true);
-                  console.log('App assignment absent: PASS');
-                } catch(error) {
-                  console.log('Primary lifecycle phase failed at: '+stage);
-                  throw error;
-                } finally {
-                  if(attempted){
-                    stage='restore synthetic app assignment';
-                    let latest=await get(assignedPath);
-                    requireCondition(latest.status===200||latest.status===404);
-                    // An accepted asynchronous removal may not be visible yet. Do not
-                    // recreate while the old assignment is still being removed.
-                    if(latest.status===200&&(removalAccepted||['REVOKED','DEPROVISIONED','INACTIVE'].includes(latest.body?.status))){
-                      latest=await waitAssignment(true);
+                    stage='synthetic profile update';
+                    const started=new Date().toISOString();
+                    attempted=true;
+                    const changed=await api('POST',path,{profile:{firstName:temporary}},current.etag);
+                    requireCondition(changed.status===200&&changed.body?.id===uid&&changed.body.profile?.firstName===temporary);
+                    console.log('Synthetic profile update: HTTP 200');
+                    await waitPush(started,'Update');
+                    const after=await get('/api/v1/apps/'+appId+'/users/'+uid);
+                    requireCondition(after.status===200&&after.body?.externalId===externalId&&after.body.syncState==='SYNCHRONIZED');
+                    console.log('Assignment identifier preserved: PASS');
+                  } finally {
+                    if(attempted){
+                      stage='restore synthetic profile';
+                      const latest=await get(path);
+                      requireCondition(latest.status===200&&latest.body?.id===uid&&latest.body.profile?.login==='alice@crmable.app');
+                      if(latest.body.profile.firstName===temporary){
+                        requireCondition(typeof latest.etag==='string'&&latest.etag.length>0);
+                        const started=new Date().toISOString();
+                        const restored=await api('POST',path,{profile:{firstName:original}},latest.etag);
+                        requireCondition(restored.status===200&&restored.body?.profile?.firstName===original);
+                        console.log('Synthetic profile restored: HTTP 200');
+                        await waitPush(started,'Restore');
+                      }else{
+                        requireCondition(latest.body.profile.firstName===original);
+                        console.log('Original profile still present');
+                      }
+                      const final=await get(path);
+                      requireCondition(final.status===200&&final.body?.profile?.firstName===original);
+                      console.log('Original firstName read-back: PASS');
                     }
-                    if(latest.status===404){
-                      const started=new Date().toISOString();
-                      // Re-check the unchanged synthetic user and scope-defining group.
-                      const latestUser=await get(path);
-                      requireCondition(latestUser.status===200&&latestUser.body?.id===uid&&latestUser.body.profile?.login===login&&latestUser.body.profile.firstName==='Alice'&&latestUser.body.status===current.body.status);
-                      const stillMembers=await get('/api/v1/groups/'+matches[0].id+'/users?limit=2');
-                      requireCondition(stillMembers.status===200&&Array.isArray(stillMembers.body)&&!stillMembers.hasNext&&stillMembers.body.length===1&&stillMembers.body[0].id===uid);
-                      // Explicitly restore the original bounded app profile in the same assignment.
-                      // Omitted nulls are populated by mappings; exact final comparison remains mandatory.
-                      const assigned=await api('POST',appPath,{id:uid,scope:'USER',credentials:{userName:login},profile:restoreProfile});
-                      requireCondition(assigned.status===200&&assigned.body?.id===uid);
-                      console.log('Synthetic app reassignment: HTTP 200');
-                      await waitLifecycle(started,['application.provision.user.reactivate','application.provision.user.activate'],'Reactivate');
-                    }else{
-                      requireCondition(latest.body?.id===uid&&latest.body.scope==='USER'&&latest.body.externalId===originalId&&latest.body.status==='PROVISIONED');
-                      console.log('Original app assignment still present');
-                    }
-                    const final=await waitAssignment(false);
-                    requireCondition(final.body.externalId===originalId&&final.body.scope==='USER'&&final.body.credentials?.userName===login&&sameProfile(final.body.profile,snapshot));
-                    const finalUser=await get(path);
-                    requireCondition(finalUser.status===200&&finalUser.body?.id===uid&&finalUser.body.profile?.login===login&&finalUser.body.status===current.body.status);
-                    console.log('Original app assignment and identifier restored: PASS');
-                    console.log('Org user status unchanged: PASS');
                   }
-                }
-                console.log('App lifecycle provider evidence: PASS');
-                }
-              }else console.log('Permission preflight: PASS (no mutations)');
+                  console.log('Profile lifecycle provider evidence: PASS');
+                }else if(['app-lifecycle','app-lifecycle-preflight'].includes(mode)){
+                  // Exercise app-local deprovisioning, not org user deactivation.
+                  stage='app lifecycle readiness';
+                  const original=assignment.body;
+                  const features=Array.isArray(app.body.features)?app.body.features:[];
+                  const readiness={
+                    directAssignment: original.id===uid&&original.scope==='USER',
+                    stableOrgUser: current.body.status!=='DEPROVISIONED'&&!current.body.transitioningToStatus,
+                    createEnabled: features.includes('PUSH_NEW_USERS'),
+                    deactivateEnabled: features.includes('PUSH_USER_DEACTIVATION'),
+                    reactivateFeatureAdvertised: features.includes('REACTIVATE_USERS'),
+                    noDestructiveFeature: !features.some(feature=>/GRANULAR|DELETE_USER|USER_DELETION/i.test(feature))
+                  };
+                  const login='alice@crmable.app';
+                  readiness.expectedUsername=original.credentials?.userName===login;
+                  readiness.noPasswordValue=!original.credentials?.password?.value;
+                  readiness.noPasswordFeature=!features.some(feature=>/PASSWORD/.test(feature)&&feature!=='PUSH_NEW_USERS_WITHOUT_PASSWORD');
+                  const snapshot=original.profile;
+                  readiness.profileObject=Boolean(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot));
+                  // Preserve app-specific profile values; mappings alone are not a backup.
+                  const u=current.body.profile;
+                  const mapped={
+                    userName:login,username:login,login,email:u.email,firstName:u.firstName,givenName:u.firstName,
+                    lastName:u.lastName,familyName:u.lastName,displayName:u.displayName||[u.firstName,u.lastName].filter(Boolean).join(' '),
+                    locale:u.locale||'en_US'
+                  };
+                  readiness.mappedProfileOnly=readiness.profileObject&&Object.entries(snapshot).every(([k,v])=>v===null||(Object.hasOwn(mapped,k)&&typeof v==='string'&&v===mapped[k]));
+                  // Okta assign API applies mappings before explicitly supplied profile values.
+                  // Restore only a bounded scalar profile from the same app and user; never credentials.
+                  const restoreProfile=boundedRestoreProfile(snapshot);
+                  readiness.restorableProfile=restoreProfile!==null;
+                  if(mode==='app-lifecycle-preflight'&&readiness.profileObject){
+                    // Only fixed schema labels and types, never raw values or unknown keys.
+                    const known=['userName','username','login','email','firstName','givenName','lastName','familyName','displayName','locale','externalId','active','emails','groups','name','middleName','honorificPrefix','honorificSuffix','preferredLanguage','timezone','userType','title','department','organization','division','employeeNumber','costCenter','manager','nickName','profileUrl','phoneNumbers','addresses'];
+                    const kind=v=>v===null?'null':Array.isArray(v)?'array':typeof v;
+                    let unknown=0;
+                    for(const [key,value] of Object.entries(snapshot)){
+                      if(!known.includes(key)){unknown++;continue;}
+                      const matches=value===null?'null':!Object.hasOwn(mapped,key)?'not-mapped':value===mapped[key]?'equal':'different';
+                      console.log('Assignment field '+key+': '+kind(value)+' '+matches);
+                    }
+                    console.log('Assignment unknown field count: '+unknown);
+                  }
+                  for(const [check,ok] of Object.entries(readiness))console.log('Lifecycle readiness '+check+': '+(ok?'PASS':'FAIL'));
+                  const ready=Object.entries(readiness).every(([check,ok])=>['reactivateFeatureAdvertised','mappedProfileOnly'].includes(check)||ok);
+                  requireCondition(ready);
+                  if(mode==='app-lifecycle-preflight'){
+                    console.log('Lifecycle preflight: PASS (no mutations)');
+                  }else{
+                  const appPath='/api/v1/apps/'+appId+'/users';
+                  const assignedPath=appPath+'/'+uid;
+                  const originalId=original.externalId;
+                  const seen=new Set();
+                  async function waitLifecycle(since,types,label,timeoutMs=90000){
+                    const filter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and ('+types.map(t=>'eventType eq "'+t+'"').join(' or ')+')';
+                    const deadline=Date.now()+timeoutMs;
+                    while(Date.now()<deadline){
+                      const result=await get('/api/v1/logs?'+new URLSearchParams({since,until:new Date().toISOString(),filter,limit:'100',sortOrder:'DESCENDING'}));
+                      requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
+                      const events=matchingEvents(result.body,{types,uid,appId,since,seen});
+                      if(events.some(e=>e.outcome?.result==='FAILURE'))throw new Error('provider lifecycle failure');
+                      const success=events.find(e=>e.outcome?.result==='SUCCESS');
+                      if(success){seen.add(success.uuid);console.log(label+' provider push: SUCCESS ('+success.eventType+')');return;}
+                      await new Promise(resolve=>setTimeout(resolve,3000));
+                    }
+                    throw new Error('provider lifecycle push not observed');
+                  }
+                  async function waitAssignment(absent){
+                    const deadline=Date.now()+60000;
+                    while(Date.now()<deadline){
+                      const r=await get(assignedPath);
+                      if(absent&&r.status===404)return r;
+                      if(!absent&&r.status===200&&r.body?.id===uid&&r.body.status==='PROVISIONED'&&r.body.syncState==='SYNCHRONIZED'&&typeof r.body.externalId==='string'&&r.body.externalId.length>0)return r;
+                      requireCondition(r.status===200||r.status===404);
+                      await new Promise(resolve=>setTimeout(resolve,3000));
+                    }
+                    throw new Error('assignment transition not confirmed');
+                  }
+                  console.log('Direct synthetic assignment and restorable profile: PASS');
+                  // Wake the fixed disposable downstream service before any mutation.
+                  // No Okta token or customer data is sent to this health endpoint.
+                  stage='downstream readiness';
+                  const warmDeadline=Date.now()+90000;
+                  let warm=false;
+                  while(Date.now()<warmDeadline){
+                    try {
+                      const health=await fetch('https://scim.crmable.app/up',{redirect:'error',signal:AbortSignal.timeout(15000)});
+                      if(health.status===200){await health.body?.cancel();warm=true;break;}
+                      await health.body?.cancel();
+                    }catch{/* Retry only the unauthenticated health check. */}
+                    await new Promise(resolve=>setTimeout(resolve,3000));
+                  }
+                  requireCondition(warm);
+                  console.log('Downstream health: PASS');
+                  let attempted=false, removalAccepted=false;
+                  try {
+                    stage='synthetic app unassignment';
+                    const started=new Date().toISOString();
+                    attempted=true;
+                    const removed=await api('DELETE',assignedPath+'?sendEmail=false');
+                    requireCondition(removed.status===204);
+                    removalAccepted=true;
+                    console.log('Synthetic app unassignment: HTTP 204');
+                    await waitLifecycle(started,['application.provision.user.deactivate'],'Deactivate',180000);
+                    await waitAssignment(true);
+                    console.log('App assignment absent: PASS');
+                  } catch(error) {
+                    console.log('Primary lifecycle phase failed at: '+stage);
+                    throw error;
+                  } finally {
+                    if(attempted){
+                      stage='restore synthetic app assignment';
+                      let latest=await get(assignedPath);
+                      requireCondition(latest.status===200||latest.status===404);
+                      // An accepted asynchronous removal may not be visible yet. Do not
+                      // recreate while the old assignment is still being removed.
+                      if(latest.status===200&&(removalAccepted||['REVOKED','DEPROVISIONED','INACTIVE'].includes(latest.body?.status))){
+                        latest=await waitAssignment(true);
+                      }
+                      if(latest.status===404){
+                        const started=new Date().toISOString();
+                        // Re-check the unchanged synthetic user and scope-defining group.
+                        const latestUser=await get(path);
+                        requireCondition(latestUser.status===200&&latestUser.body?.id===uid&&latestUser.body.profile?.login===login&&latestUser.body.profile.firstName==='Alice'&&latestUser.body.status===current.body.status);
+                        const stillMembers=await get('/api/v1/groups/'+matches[0].id+'/users?limit=2');
+                        requireCondition(stillMembers.status===200&&Array.isArray(stillMembers.body)&&!stillMembers.hasNext&&stillMembers.body.length===1&&stillMembers.body[0].id===uid);
+                        // Explicitly restore the original bounded app profile in the same assignment.
+                        // Omitted nulls are populated by mappings; exact final comparison remains mandatory.
+                        const assigned=await api('POST',appPath,{id:uid,scope:'USER',credentials:{userName:login},profile:restoreProfile});
+                        requireCondition(assigned.status===200&&assigned.body?.id===uid);
+                        console.log('Synthetic app reassignment: HTTP 200');
+                        await waitLifecycle(started,['application.provision.user.reactivate','application.provision.user.activate'],'Reactivate');
+                      }else{
+                        requireCondition(latest.body?.id===uid&&latest.body.scope==='USER'&&latest.body.externalId===originalId&&latest.body.status==='PROVISIONED');
+                        console.log('Original app assignment still present');
+                      }
+                      const final=await waitAssignment(false);
+                      requireCondition(final.body.externalId===originalId&&final.body.scope==='USER'&&final.body.credentials?.userName===login&&sameProfile(final.body.profile,snapshot));
+                      const finalUser=await get(path);
+                      requireCondition(finalUser.status===200&&finalUser.body?.id===uid&&finalUser.body.profile?.login===login&&finalUser.body.status===current.body.status);
+                      console.log('Original app assignment and identifier restored: PASS');
+                      console.log('Org user status unchanged: PASS');
+                    }
+                  }
+                  console.log('App lifecycle provider evidence: PASS');
+                  }
+                }else console.log('Permission preflight: PASS (no mutations)');
+              }
+              console.log('Acceptance scenario: PASS ('+mode+')');
+            } catch {
+              console.log('Smoke failed at: '+stage);
+              process.exitCode=1;
             }
-            console.log('Acceptance scenario: PASS ('+mode+')');
-          } catch {
-            console.log('Smoke failed at: '+stage);
-            process.exitCode=1;
           }
+
+          // Inline workflow execution has no script filename; direct CLI execution is explicit.
+          if (!process.argv[1] || import.meta.url===pathToFileURL(process.argv[1]).href) await run();
           JS

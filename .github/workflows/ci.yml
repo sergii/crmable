@@ -29,6 +29,10 @@ jobs:
           awk '/^          node --input-type=module <<.REQUEST./ { capture=1; next } /^          REQUEST$/ { capture=0; exit } capture { sub(/^          /,""); print }' .github/workflows/okta-readonly.yml > "$RUNNER_TEMP/okta-request.mjs"
           test -s "$RUNNER_TEMP/okta-request.mjs"
           node --check "$RUNNER_TEMP/okta-request.mjs"
+      - name: Verify generated workflow and run focused acceptance tests
+        run: |
+          node acceptance/okta/sync-workflow.mjs
+          node --test acceptance/okta/smoke.test.mjs
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
