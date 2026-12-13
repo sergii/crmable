@@ -83,6 +83,16 @@ class ScimAcceptanceTest < ActionDispatch::IntegrationTest
     query = URI.encode_www_form(filter: 'externalId eq "External-A"')
     assert_equal [id], request_scim(:get, "/Users?#{query}", "okta", expected: 200).fetch("Resources").map { |row| row.fetch("id") }
     assert_empty request_scim(:get, "/Users?#{query}", "entra", expected: 200).fetch("Resources")
+    echoed = created.merge("name" => { "givenName" => "Updated by PUT", "familyName" => "Synthetic" },
+      "meta" => { "resourceType" => "User", "location" => "https://example.test/untrusted-location" })
+    replaced = request_scim(:put, path, "okta", expected: 200, data: echoed)
+    assert_equal "Updated by PUT", replaced.dig("name", "givenName")
+    assert_equal id, replaced.fetch("id")
+    assert_equal created.fetch("meta"), replaced.fetch("meta")
+    assert_equal replaced, request_scim(:get, path, "okta", expected: 200)
+    assert_equal "Updated by PUT", record.reload.scim_profile.dig("name", "givenName")
+    refute_includes record.attributes.to_json, "untrusted-location"
+    request_scim(:put, path, "entra", expected: 400, data: echoed)
     assert_equal "Updated", patch_scim(path, "okta", "replace", "name.givenName", "Updated").dig("name", "givenName")
     request_scim(:get, path, "entra", expected: 404)
     request_scim(:put, path, "okta", expected: 400, data: payload)
