@@ -6,10 +6,10 @@ on:
   workflow_dispatch:
     inputs:
       mode:
-        description: 'Read-only baseline, permission preflight, or reversible Alice profile test'
+        description: 'Read-only baseline, permission preflight, reversible profile or app lifecycle test'
         type: choice
         default: read-only
-        options: [read-only, preflight, profile-update]
+        options: [read-only, preflight, profile-update, app-lifecycle]
 permissions: {}
 concurrency:
   group: okta-acceptance
@@ -32,7 +32,7 @@ jobs:
         run: |
           node --input-type=module <<'REQUEST'
           import { appendFileSync } from 'node:fs';
-          const allowed = ['read-only','preflight','profile-update'];
+          const allowed = ['read-only','preflight','profile-update','app-lifecycle'];
           let mode;
           if (process.env.GITHUB_EVENT_NAME === 'workflow_dispatch') {
             mode = process.env.MANUAL_MODE;
@@ -56,7 +56,7 @@ jobs:
             throw new Error('Unsupported event');
           }
           if (!allowed.includes(mode)) throw new Error('Unsupported scenario');
-          if (mode === 'profile-update' && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+          if (['profile-update','app-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
           appendFileSync(process.env.GITHUB_OUTPUT,'mode='+mode+'\n');
           console.log('Resolved scenario: '+mode);
           REQUEST
@@ -79,10 +79,10 @@ jobs:
           const tokenUrl = origin + '/oauth2/v1/token';
           const scopes = ['okta.apps.read','okta.groups.read','okta.logs.read','okta.users.read'];
           const mode = process.env.ACCEPTANCE_MODE;
-          if (!['read-only','preflight','profile-update'].includes(mode)) throw new Error('Invalid mode');
-          if (mode === 'profile-update' && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
-          if (mode !== 'read-only') scopes.push('okta.users.manage');
-          if (mode === 'preflight') scopes.push('okta.apps.manage');
+          if (!['read-only','preflight','profile-update','app-lifecycle'].includes(mode)) throw new Error('Invalid mode');
+          if (['profile-update','app-lifecycle'].includes(mode) && process.env.GITHUB_RUN_ATTEMPT !== '1') throw new Error('Use a new request for a write scenario, not rerun');
+          if (mode === 'profile-update' || mode === 'preflight') scopes.push('okta.users.manage');
+          if (mode === 'preflight' || mode === 'app-lifecycle') scopes.push('okta.apps.manage');
           const enc = value => Buffer.from(JSON.stringify(value)).toString('base64url');
           const now = () => Math.floor(Date.now() / 1000);
           let stage = 'secret';
@@ -296,6 +296,105 @@ jobs:
                   }
                 }
                 console.log('Profile lifecycle provider evidence: PASS');
+              }else if(mode==='app-lifecycle'){
+                // Exercise app-local deprovisioning, not org user deactivation.
+                stage='app lifecycle readiness';
+                const original=assignment.body;
+                requireCondition(original.id===uid&&original.scope==='USER'&&current.body.status!=='DEPROVISIONED'&&!current.body.transitioningToStatus);
+                requireCondition(Array.isArray(app.body.features)&&['PUSH_NEW_USERS','PUSH_USER_DEACTIVATION'].every(feature=>app.body.features.includes(feature)));
+                requireCondition(!app.body.features.some(feature=>/GRANULAR|DELETE_USER|USER_DELETION/i.test(feature)));
+                const login='alice@crmable.app';
+                requireCondition(original.credentials?.userName===login);
+                requireCondition(!original.credentials?.password?.value);
+                requireCondition(!app.body.features.some(feature=>/PASSWORD/.test(feature)&&feature!=='PUSH_NEW_USERS_WITHOUT_PASSWORD'));
+                const snapshot=original.profile;
+                requireCondition(snapshot&&typeof snapshot==='object'&&!Array.isArray(snapshot));
+                // Do not remove assignments with non-mapped/custom non-null profile values.
+                const u=current.body.profile;
+                const mapped={
+                  userName:login,username:login,login,email:u.email,firstName:u.firstName,givenName:u.firstName,
+                  lastName:u.lastName,familyName:u.lastName,displayName:u.displayName||[u.firstName,u.lastName].filter(Boolean).join(' '),
+                  locale:u.locale||'en_US'
+                };
+                requireCondition(Object.entries(snapshot).every(([k,v])=>v===null||(Object.hasOwn(mapped,k)&&typeof v==='string'&&v===mapped[k])));
+                const appPath='/api/v1/apps/'+appId+'/users';
+                const assignedPath=appPath+'/'+uid;
+                const originalId=original.externalId;
+                const seen=new Set();
+                const sameProfile=(a,b)=>a&&b&&Object.keys(a).length===Object.keys(b).length&&Object.entries(a).every(([k,v])=>Object.hasOwn(b,k)&&b[k]===v);
+                async function waitLifecycle(since,types,label){
+                  const filter='target.id eq "'+uid+'" and target.id eq "'+appId+'" and ('+types.map(t=>'eventType eq "'+t+'"').join(' or ')+')';
+                  const deadline=Date.now()+75000;
+                  while(Date.now()<deadline){
+                    const result=await get('/api/v1/logs?'+new URLSearchParams({since,until:new Date().toISOString(),filter,limit:'100',sortOrder:'DESCENDING'}));
+                    requireCondition(result.status===200&&Array.isArray(result.body)&&!result.hasNext);
+                    const events=result.body.filter(e=>types.includes(e.eventType)&&e.target?.some(t=>t.id===uid)&&e.target?.some(t=>t.id===appId)&&Date.parse(e.published)>=Date.parse(since)&&typeof e.uuid==='string'&&!seen.has(e.uuid));
+                    if(events.some(e=>e.outcome?.result==='FAILURE'))throw new Error('provider lifecycle failure');
+                    const success=events.find(e=>e.outcome?.result==='SUCCESS');
+                    if(success){seen.add(success.uuid);console.log(label+' provider push: SUCCESS ('+success.eventType+')');return;}
+                    await new Promise(resolve=>setTimeout(resolve,3000));
+                  }
+                  throw new Error('provider lifecycle push not observed');
+                }
+                async function waitAssignment(absent){
+                  const deadline=Date.now()+60000;
+                  while(Date.now()<deadline){
+                    const r=await get(assignedPath);
+                    if(absent&&r.status===404)return r;
+                    if(!absent&&r.status===200&&r.body?.id===uid&&r.body.status==='PROVISIONED'&&r.body.syncState==='SYNCHRONIZED'&&typeof r.body.externalId==='string'&&r.body.externalId.length>0)return r;
+                    requireCondition(r.status===200||r.status===404);
+                    await new Promise(resolve=>setTimeout(resolve,3000));
+                  }
+                  throw new Error('assignment transition not confirmed');
+                }
+                console.log('Direct synthetic assignment and mapped profile: PASS');
+                let attempted=false, removalAccepted=false;
+                try {
+                  stage='synthetic app unassignment';
+                  const started=new Date().toISOString();
+                  attempted=true;
+                  const removed=await api('DELETE',assignedPath+'?sendEmail=false');
+                  requireCondition(removed.status===204);
+                  removalAccepted=true;
+                  console.log('Synthetic app unassignment: HTTP 204');
+                  await waitLifecycle(started,['application.provision.user.deactivate'],'Deactivate');
+                  await waitAssignment(true);
+                  console.log('App assignment absent: PASS');
+                } finally {
+                  if(attempted){
+                    stage='restore synthetic app assignment';
+                    let latest=await get(assignedPath);
+                    requireCondition(latest.status===200||latest.status===404);
+                    // An accepted asynchronous removal may not be visible yet. Do not
+                    // recreate while the old assignment is still being removed.
+                    if(latest.status===200&&(removalAccepted||['REVOKED','DEPROVISIONED','INACTIVE'].includes(latest.body?.status))){
+                      latest=await waitAssignment(true);
+                    }
+                    if(latest.status===404){
+                      const started=new Date().toISOString();
+                      // Re-check the unchanged synthetic user and scope-defining group.
+                      const latestUser=await get(path);
+                      requireCondition(latestUser.status===200&&latestUser.body?.id===uid&&latestUser.body.profile?.login===login&&latestUser.body.profile.firstName==='Alice'&&latestUser.body.status===current.body.status);
+                      const stillMembers=await get('/api/v1/groups/'+matches[0].id+'/users?limit=2');
+                      requireCondition(stillMembers.status===200&&Array.isArray(stillMembers.body)&&!stillMembers.hasNext&&stillMembers.body.length===1&&stillMembers.body[0].id===uid);
+                      // Mapped profile attributes are reconstructed by Okta; never replay credentials or arbitrary fields.
+                      const assigned=await api('POST',appPath,{id:uid,scope:'USER',credentials:{userName:login}});
+                      requireCondition(assigned.status===200&&assigned.body?.id===uid);
+                      console.log('Synthetic app reassignment: HTTP 200');
+                      await waitLifecycle(started,['application.provision.user.reactivate','application.provision.user.activate'],'Reactivate');
+                    }else{
+                      requireCondition(latest.body?.id===uid&&latest.body.scope==='USER'&&latest.body.externalId===originalId&&latest.body.status==='PROVISIONED');
+                      console.log('Original app assignment still present');
+                    }
+                    const final=await waitAssignment(false);
+                    requireCondition(final.body.externalId===originalId&&final.body.scope==='USER'&&final.body.credentials?.userName===login&&sameProfile(final.body.profile,snapshot));
+                    const finalUser=await get(path);
+                    requireCondition(finalUser.status===200&&finalUser.body?.id===uid&&finalUser.body.profile?.login===login&&finalUser.body.status===current.body.status);
+                    console.log('Original app assignment and identifier restored: PASS');
+                    console.log('Org user status unchanged: PASS');
+                  }
+                }
+                console.log('App lifecycle provider evidence: PASS');
               }else console.log('Permission preflight: PASS (no mutations)');
             }
             console.log('Acceptance scenario: PASS ('+mode+')');
