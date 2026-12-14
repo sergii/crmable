@@ -10,9 +10,24 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_15_010000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_15_020000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
+
+  create_table "access_grants", force: :cascade do |t|
+    t.bigint "organization_id", null: false
+    t.bigint "membership_id", null: false
+    t.bigint "team_id"
+    t.bigint "directory_id"
+    t.string "source_kind", null: false
+    t.string "source_key", null: false, collation: "C"
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["directory_id", "source_kind", "source_key", "membership_id", "team_id"], name: "access_grants_source_target", unique: true, nulls_not_distinct: true
+    t.index ["membership_id", "organization_id", "team_id"], name: "access_grants_member_target"
+    t.index ["team_id", "organization_id"], name: "access_grants_team_org"
+    t.check_constraint "source_kind::text = 'manual'::text AND directory_id IS NULL AND source_key::text = 'manual'::text OR source_kind::text = 'identity'::text AND directory_id IS NOT NULL AND team_id IS NULL OR source_kind::text = 'group'::text AND directory_id IS NOT NULL AND team_id IS NOT NULL", name: "access_grants_source_shape"
+  end
 
   create_table "memberships", force: :cascade do |t|
     t.bigint "organization_id", null: false
@@ -144,6 +159,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_15_010000) do
     t.index ["email_address"], name: "index_users_on_email_address", unique: true
   end
 
+  add_foreign_key "access_grants", "memberships", column: ["membership_id", "organization_id"], primary_key: ["id", "organization_id"]
+  add_foreign_key "access_grants", "scim_directories", column: ["directory_id", "organization_id"], primary_key: ["id", "organization_id"]
+  add_foreign_key "access_grants", "teams", column: ["team_id", "organization_id"], primary_key: ["id", "organization_id"]
   add_foreign_key "memberships", "organizations"
   add_foreign_key "memberships", "users"
   add_foreign_key "scim_directories", "organizations", column: ["organization_id", "tenant_key"], primary_key: ["id", "tenant_key"]
