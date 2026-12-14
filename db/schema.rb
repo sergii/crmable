@@ -10,14 +10,48 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_13_030000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
+
+  create_table "memberships", force: :cascade do |t|
+    t.bigint "organization_id", null: false
+    t.bigint "user_id", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["id", "organization_id"], name: "memberships_id_org", unique: true
+    t.index ["organization_id", "user_id"], name: "memberships_org_user", unique: true
+    t.index ["organization_id"], name: "index_memberships_on_organization_id"
+    t.index ["user_id"], name: "index_memberships_on_user_id"
+  end
+
+  create_table "organizations", force: :cascade do |t|
+    t.string "tenant_key", null: false, collation: "C"
+    t.string "name", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["id", "tenant_key"], name: "organizations_id_tenant", unique: true
+    t.index ["tenant_key"], name: "index_organizations_on_tenant_key", unique: true
+  end
 
   create_table "scim_directories", force: :cascade do |t|
     t.string "tenant_key", null: false, collation: "C"
     t.string "directory_key", null: false, collation: "C"
+    t.bigint "organization_id"
+    t.index ["id", "organization_id"], name: "scim_directories_id_org", unique: true
+    t.index ["organization_id"], name: "index_scim_directories_on_organization_id"
     t.index ["tenant_key", "directory_key"], name: "scim_directory_scope", unique: true
+  end
+
+  create_table "scim_group_mappings", force: :cascade do |t|
+    t.bigint "directory_id", null: false
+    t.bigint "organization_id", null: false
+    t.string "scim_id", null: false, collation: "C"
+    t.bigint "team_id", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["directory_id", "scim_id", "team_id"], name: "scim_group_mappings_source_team", unique: true
+    t.index ["team_id", "organization_id"], name: "scim_group_mappings_team"
   end
 
   create_table "scim_groups", force: :cascade do |t|
@@ -28,6 +62,17 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_13_030000) do
     t.string "name_key", null: false, collation: "C"
     t.index ["tenant_key", "directory_key", "name_key"], name: "scim_groups_scope_name"
     t.index ["tenant_key", "directory_key", "scim_id"], name: "scim_groups_scope_id", unique: true
+  end
+
+  create_table "scim_identity_links", force: :cascade do |t|
+    t.bigint "directory_id", null: false
+    t.bigint "organization_id", null: false
+    t.string "scim_id", null: false, collation: "C"
+    t.bigint "membership_id", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["directory_id", "scim_id"], name: "scim_identity_links_source", unique: true
+    t.index ["membership_id", "organization_id"], name: "scim_identity_links_membership"
   end
 
   create_table "scim_memberships", force: :cascade do |t|
@@ -61,6 +106,16 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_13_030000) do
     t.index ["user_id"], name: "index_sessions_on_user_id"
   end
 
+  create_table "teams", force: :cascade do |t|
+    t.bigint "organization_id", null: false
+    t.string "name", null: false
+    t.datetime "created_at", null: false
+    t.datetime "updated_at", null: false
+    t.index ["id", "organization_id"], name: "teams_id_org", unique: true
+    t.index ["organization_id", "name"], name: "teams_org_name", unique: true
+    t.index ["organization_id"], name: "index_teams_on_organization_id"
+  end
+
   create_table "users", force: :cascade do |t|
     t.string "email_address", null: false
     t.string "password_digest", null: false
@@ -69,9 +124,17 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_13_030000) do
     t.index ["email_address"], name: "index_users_on_email_address", unique: true
   end
 
+  add_foreign_key "memberships", "organizations"
+  add_foreign_key "memberships", "users"
+  add_foreign_key "scim_directories", "organizations", column: ["organization_id", "tenant_key"], primary_key: ["id", "tenant_key"]
+  add_foreign_key "scim_group_mappings", "scim_directories", column: ["directory_id", "organization_id"], primary_key: ["id", "organization_id"]
+  add_foreign_key "scim_group_mappings", "teams", column: ["team_id", "organization_id"], primary_key: ["id", "organization_id"]
   add_foreign_key "scim_groups", "scim_directories", column: ["tenant_key", "directory_key"], primary_key: ["tenant_key", "directory_key"]
+  add_foreign_key "scim_identity_links", "memberships", column: ["membership_id", "organization_id"], primary_key: ["id", "organization_id"]
+  add_foreign_key "scim_identity_links", "scim_directories", column: ["directory_id", "organization_id"], primary_key: ["id", "organization_id"]
   add_foreign_key "scim_memberships", "scim_groups", column: ["tenant_key", "directory_key", "group_id"], primary_key: ["tenant_key", "directory_key", "scim_id"]
   add_foreign_key "scim_memberships", "scim_users", column: ["tenant_key", "directory_key", "user_id"], primary_key: ["tenant_key", "directory_key", "scim_id"]
   add_foreign_key "scim_users", "scim_directories", column: ["tenant_key", "directory_key"], primary_key: ["tenant_key", "directory_key"]
   add_foreign_key "sessions", "users"
+  add_foreign_key "teams", "organizations"
 end

@@ -1,0 +1,9 @@
+# R6.3 - Identity integration foundation (candidate)
+
+Base: CRMable 86d9dd737d5c7bce06f031074d2d0d5620d87c9b.
+
+This increment provides Organization, Membership, Team and explicit SCIM identity/group mappings. It does not grant application access or change existing provider-lab credentials, routes, Scimable pin, or SCIM protocol models. The existing flat storage classes are retained until a separate namespace migration is reviewed. Existing directories remain unbound to organizations; no account is linked automatically. Organization tenant keys are unique; composite foreign keys enforce agreement between the bound directory and the membership or team. Identity links and group mappings deliberately survive SCIM resource deletion; no FK to SCIM User/Group.
+
+`Scim::RegisterMapping` is a trusted service for a future authorized administrative workflow. The caller must verify ownership and authorization before calling it. It locks the directory, checks the scoped resource, and records a mapping; neither userName nor externalId establishes ownership. Direct database writes must follow the same directory-lock contract. Mapping records are not access grants. No automatic business provisioning, session revocation, credentials, roles, team membership, or outbox is implemented here. R6.4 defines source-aware grants and reconciliation before production access is enabled.
+
+Required validation before PR: regenerate db/schema.rb from migrations on disposable PostgreSQL 17, verify schema diff, rollback/reapply new migration, Rails 8.1/Ruby 4.0.10 Zeitwerk, full test suite, render-start regression and existing Okta synthetic acceptance. Schema index ordering was corrected from the first disposable PostgreSQL 17 preflight dump; the updated candidate must pass the exact schema comparison. No migration or deployment against live Render or Okta.

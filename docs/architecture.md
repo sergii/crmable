@@ -12,3 +12,7 @@ A small Rails monolith with PostgreSQL. CRM business features stay minimal: comp
 - Acceptance: real Okta and Entra directories over a test HTTPS tunnel, then staging.
 
 An identity-provider login never bypasses membership authorization. Deactivation in one organization must not disable another. All external claims, credentials, and tenant boundaries require explicit validation. Use synthetic data only until acceptance is complete.
+
+## R6.3 candidate
+
+See [identity foundation](identity-foundation.md) for the proposed organization/directory binding and source mapping contract. Access grants and reconciliation are separate work.
