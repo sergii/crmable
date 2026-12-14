@@ -10,7 +10,7 @@
 #
 # It's strongly recommended that you check this file into your version control system.
 
-ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
+ActiveRecord::Schema[8.1].define(version: 2026_12_15_010000) do
   # These are extensions that must be enabled in order to support this database
   enable_extension "pg_catalog.plpgsql"
 
@@ -32,6 +32,13 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
     t.datetime "updated_at", null: false
     t.index ["id", "tenant_key"], name: "organizations_id_tenant", unique: true
     t.index ["tenant_key"], name: "index_organizations_on_tenant_key", unique: true
+  end
+
+  create_table "scim_audit_events", force: :cascade do |t|
+    t.string "event_id", null: false
+    t.jsonb "payload", null: false
+    t.datetime "created_at", null: false
+    t.index ["event_id"], name: "index_scim_audit_events_on_event_id", unique: true
   end
 
   create_table "scim_directories", force: :cascade do |t|
@@ -84,6 +91,19 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
     t.index ["tenant_key", "directory_key", "user_id", "group_id"], name: "scim_membership_scope_user_group"
   end
 
+  create_table "scim_outbox_events", force: :cascade do |t|
+    t.string "event_id", null: false
+    t.bigint "directory_id", null: false
+    t.bigint "organization_id", null: false
+    t.string "resource_type", null: false
+    t.string "scim_id", null: false, collation: "C"
+    t.string "operation", null: false
+    t.datetime "created_at", null: false
+    t.datetime "processed_at"
+    t.index ["directory_id", "processed_at", "id"], name: "scim_outbox_directory_pending"
+    t.index ["event_id"], name: "index_scim_outbox_events_on_event_id", unique: true
+  end
+
   create_table "scim_users", force: :cascade do |t|
     t.string "tenant_key", null: false, collation: "C"
     t.string "directory_key", null: false, collation: "C"
@@ -134,6 +154,7 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
   add_foreign_key "scim_identity_links", "scim_directories", column: ["directory_id", "organization_id"], primary_key: ["id", "organization_id"]
   add_foreign_key "scim_memberships", "scim_groups", column: ["tenant_key", "directory_key", "group_id"], primary_key: ["tenant_key", "directory_key", "scim_id"]
   add_foreign_key "scim_memberships", "scim_users", column: ["tenant_key", "directory_key", "user_id"], primary_key: ["tenant_key", "directory_key", "scim_id"]
+  add_foreign_key "scim_outbox_events", "scim_directories", column: ["directory_id", "organization_id"], primary_key: ["id", "organization_id"]
   add_foreign_key "scim_users", "scim_directories", column: ["tenant_key", "directory_key"], primary_key: ["tenant_key", "directory_key"]
   add_foreign_key "sessions", "users"
   add_foreign_key "teams", "organizations"
