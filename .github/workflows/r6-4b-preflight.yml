@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: '69612658eca1d4b27f191119897d88b8a22ec52a'
+          ref: '99e0d44c3e9718fdf93c20003a1fe32d2eab1a9e'
       - name: Check Okta acceptance script syntax
         shell: bash
         run: |
@@ -54,12 +54,12 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: '69612658eca1d4b27f191119897d88b8a22ec52a'
+          ref: '99e0d44c3e9718fdf93c20003a1fe32d2eab1a9e'
       - uses: ruby/setup-ruby@v1
         with:
           bundler: '4.0.20'
           bundler-cache: true
-      - run: test "$(git rev-parse HEAD)" = '69612658eca1d4b27f191119897d88b8a22ec52a'
+      - run: test "$(git rev-parse HEAD)" = '99e0d44c3e9718fdf93c20003a1fe32d2eab1a9e'
       - run: bin/rails db:migrate
       - run: git diff --exit-code -- db/schema.rb
       - run: bin/rails db:rollback STEP=1
@@ -95,7 +95,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-          ref: '69612658eca1d4b27f191119897d88b8a22ec52a'
+          ref: '99e0d44c3e9718fdf93c20003a1fe32d2eab1a9e'
       - uses: ruby/setup-ruby@v1
         with:
           bundler: '4.0.20'

@@ -37,7 +37,7 @@ class ScimAccessReconciliationTest < ActionDispatch::IntegrationTest
       c.resource :users, model: ScimUser, label: :user_name, folded_label: :name_key, active: :active
       c.resource :groups, model: ScimGroup, label: :display_name, folded_label: :name_key
     end
-    @app = config.build(mount_path: ROOT)
+    @scim_app = config.build(mount_path: ROOT)
     manual(@other_member)
     post session_path, params: { email_address: @user.email_address, password: "synthetic-password" }
     assert_redirected_to root_path
@@ -231,7 +231,7 @@ class ScimAccessReconciliationTest < ActionDispatch::IntegrationTest
   end
 
   def scim(method, path, expected:, token: @tokens.keys.first, body: nil)
-    response = Rack::MockRequest.new(->(env) { @app.call(env.merge("SCRIPT_NAME" => ROOT)) }).request(method, path,
+    response = Rack::MockRequest.new(->(env) { @scim_app.call(env.merge("SCRIPT_NAME" => ROOT)) }).request(method, path,
       "HTTP_AUTHORIZATION" => "Bearer #{token}", "CONTENT_TYPE" => "application/scim+json", input: body ? JSON.generate(body) : "")
     assert_equal expected, response.status, response.body
     JSON.parse(response.body) unless response.body.empty?
