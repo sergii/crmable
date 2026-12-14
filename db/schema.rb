@@ -19,10 +19,10 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
     t.bigint "user_id", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
-    t.index ["organization_id"], name: "index_memberships_on_organization_id"
-    t.index ["user_id"], name: "index_memberships_on_user_id"
     t.index ["id", "organization_id"], name: "memberships_id_org", unique: true
     t.index ["organization_id", "user_id"], name: "memberships_org_user", unique: true
+    t.index ["organization_id"], name: "index_memberships_on_organization_id"
+    t.index ["user_id"], name: "index_memberships_on_user_id"
   end
 
   create_table "organizations", force: :cascade do |t|
@@ -30,16 +30,16 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
     t.string "name", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
-    t.index ["tenant_key"], name: "index_organizations_on_tenant_key", unique: true
     t.index ["id", "tenant_key"], name: "organizations_id_tenant", unique: true
+    t.index ["tenant_key"], name: "index_organizations_on_tenant_key", unique: true
   end
 
   create_table "scim_directories", force: :cascade do |t|
     t.string "tenant_key", null: false, collation: "C"
     t.string "directory_key", null: false, collation: "C"
     t.bigint "organization_id"
-    t.index ["organization_id"], name: "index_scim_directories_on_organization_id"
     t.index ["id", "organization_id"], name: "scim_directories_id_org", unique: true
+    t.index ["organization_id"], name: "index_scim_directories_on_organization_id"
     t.index ["tenant_key", "directory_key"], name: "scim_directory_scope", unique: true
   end
 
@@ -71,8 +71,8 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
     t.bigint "membership_id", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
-    t.index ["membership_id", "organization_id"], name: "scim_identity_links_membership"
     t.index ["directory_id", "scim_id"], name: "scim_identity_links_source", unique: true
+    t.index ["membership_id", "organization_id"], name: "scim_identity_links_membership"
   end
 
   create_table "scim_memberships", force: :cascade do |t|
@@ -111,9 +111,9 @@ ActiveRecord::Schema[8.1].define(version: 2026_12_15_000000) do
     t.string "name", null: false
     t.datetime "created_at", null: false
     t.datetime "updated_at", null: false
-    t.index ["organization_id"], name: "index_teams_on_organization_id"
     t.index ["id", "organization_id"], name: "teams_id_org", unique: true
     t.index ["organization_id", "name"], name: "teams_org_name", unique: true
+    t.index ["organization_id"], name: "index_teams_on_organization_id"
   end
 
   create_table "users", force: :cascade do |t|
