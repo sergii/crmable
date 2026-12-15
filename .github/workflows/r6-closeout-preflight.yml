@@ -1,0 +1,146 @@
+name: R6 E1-E5 isolated CRMable preflight
+on:
+  push:
+    branches: [preflight/r6-closeout]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  acceptance-syntax:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 'bd8ba35f5c168c1a290d5b77f8b759156b9248d3'
+      - name: Check Okta acceptance script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          awk '/^          node --input-type=module <<.JS./ { capture=1; next } /^          JS$/ { capture=0; exit } capture { sub(/^          /,""); print }' .github/workflows/okta-readonly.yml > "$RUNNER_TEMP/okta-acceptance.mjs"
+          test -s "$RUNNER_TEMP/okta-acceptance.mjs"
+          node --check "$RUNNER_TEMP/okta-acceptance.mjs"
+          awk '/^          node --input-type=module <<.REQUEST./ { capture=1; next } /^          REQUEST$/ { capture=0; exit } capture { sub(/^          /,""); print }' .github/workflows/okta-readonly.yml > "$RUNNER_TEMP/okta-request.mjs"
+          test -s "$RUNNER_TEMP/okta-request.mjs"
+          node --check "$RUNNER_TEMP/okta-request.mjs"
+      - name: Verify generated workflow and run focused acceptance tests
+        run: |
+          node acceptance/okta/sync-workflow.mjs
+          node --test acceptance/okta/smoke.test.mjs
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17.12-trixie
+        env:
+          POSTGRES_USER: crmable
+          POSTGRES_PASSWORD: ci_only
+          POSTGRES_DB: crmable_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U crmable -d crmable_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      RAILS_ENV: test
+      DATABASE_URL: postgresql://crmable:ci_only@127.0.0.1:5432/crmable_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 'bd8ba35f5c168c1a290d5b77f8b759156b9248d3'
+      - uses: ruby/setup-ruby@v1
+        with:
+          bundler: '4.0.20'
+          bundler-cache: true
+      - run: bin/rails db:migrate
+      - run: git diff --exit-code -- db/schema.rb
+      - run: bin/rails db:rollback STEP=1
+      - run: bin/rails db:migrate
+      - run: git diff --exit-code -- db/schema.rb
+      - run: bin/rails zeitwerk:check
+      - run: bin/rails test
+      - name: Verify exact Scimable pin and benchmark integrated authorization
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CRMABLE_EXPECTED_SCIMABLE_SHA="$(ruby -e 'print File.read("Gemfile.lock")[/revision: ([a-f0-9]{40})/, 1]')"
+          test -n "$CRMABLE_EXPECTED_SCIMABLE_SHA"
+          bundle exec ruby -rbundler -e 'spec = Bundler.load.specs.find { |s| s.name == "scimable" }; abort "Pin mismatch" unless spec.source.revision == ENV.fetch("CRMABLE_EXPECTED_SCIMABLE_SHA")'
+          CRMABLE_CLOSEOUT_BENCHMARK=1 CRMABLE_BENCHMARK_OUTPUT="$RUNNER_TEMP/crmable-benchmark.json" bin/rails test test/integration/scim_access_reconciliation_test.rb -n /bounded_production/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crmable-closeout-benchmark
+          path: ${{ runner.temp }}/crmable-benchmark.json
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: crmable-schema
+          path: db/schema.rb
+          if-no-files-found: error
+  render-start:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17.12-trixie
+        env:
+          POSTGRES_USER: crmable
+          POSTGRES_PASSWORD: ci_only
+          POSTGRES_DB: crmable_render_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U crmable -d crmable_render_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    env:
+      DATABASE_URL: postgresql://crmable:ci_only@127.0.0.1:5432/crmable_render_test
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 'bd8ba35f5c168c1a290d5b77f8b759156b9248d3'
+      - uses: ruby/setup-ruby@v1
+        with:
+          bundler: '4.0.20'
+          bundler-cache: true
+      - run: bash -n script/render-start script/render-start-test
+      - run: bash script/render-start-test
+  audit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: 'bd8ba35f5c168c1a290d5b77f8b759156b9248d3'
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: '4.0.10'
+          bundler: '4.0.20'
+      - name: Locked Ruby dependency advisory evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/crmable-audit"
+          mkdir -p "$out"
+          gem install bundler-audit -v 0.9.3 --no-document
+          git clone --depth 1 https://github.com/rubysec/ruby-advisory-db.git "$RUNNER_TEMP/ruby-advisory-db"
+          printf 'ignore: []\n' > "$RUNNER_TEMP/audit-config.yml"
+          { date -u +%FT%TZ; git rev-parse HEAD; git -C "$RUNNER_TEMP/ruby-advisory-db" log -1 --format='%H %cI'; sha256sum Gemfile.lock; bundle-audit version; } | tee "$out/provenance.txt"
+          bundle-audit check --database "$RUNNER_TEMP/ruby-advisory-db" --no-update --config "$RUNNER_TEMP/audit-config.yml" --gemfile-lock Gemfile.lock --format json --output "$out/results.json"
+          ruby -rjson -e 'rows = JSON.parse(File.read(ARGV.fetch(0))).fetch("results"); abort "Invalid audit results" unless rows.is_a?(Array); puts "Findings: #{rows.size}"; abort "Advisory findings" unless rows.empty?' "$out/results.json"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: crmable-advisory-evidence
+          path: ${{ runner.temp }}/crmable-audit/
+          if-no-files-found: error
