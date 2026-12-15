@@ -1,7 +1,7 @@
 GIT
   remote: https://github.com/sergii/scimable.git
-  revision: 86d8f6a20aee1a7c6c35205b3c9679ebe6623633
-  ref: 86d8f6a20aee1a7c6c35205b3c9679ebe6623633
+  revision: ddb71485d7c5f65db7f67a95e162c402b2c9aab9
+  ref: ddb71485d7c5f65db7f67a95e162c402b2c9aab9
   specs:
     scimable (0.0.1.alpha1)
       json (~> 3.2)

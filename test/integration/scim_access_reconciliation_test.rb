@@ -53,6 +53,7 @@ class ScimAccessReconciliationTest < ActionDispatch::IntegrationTest
       [ScimMembership, ScimGroup, ScimUser, ScimDirectory].each { |model| model.where(tenant_key: @org.tenant_key).delete_all }
       Team.where(organization_id: [@org.id, @other_org.id]).delete_all
       Membership.where(organization_id: [@org.id, @other_org.id]).delete_all
+      Array(@benchmark_users).each(&:destroy!)
       @user.destroy!
       @org.destroy!
       @other_org.destroy!
@@ -191,6 +192,66 @@ class ScimAccessReconciliationTest < ActionDispatch::IntegrationTest
     assert_raises(ActiveRecord::StatementInvalid) do
       AccessGrant.create!(organization: @org, membership: @member, directory: @directory,
         source_kind: "manual", source_key: "manual")
+    end
+  end
+
+  if ENV["CRMABLE_CLOSEOUT_BENCHMARK"] == "1"
+    test "bounded production-like directory mutation and access benchmark" do
+      @benchmark_users = []
+      id = user_id
+      Scim::RegisterMapping.identity(directory: @directory, scim_id: id, membership: @member)
+      seeded = 1
+      reports = []
+      clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
+      measure = ->(work) {
+        queries = 0
+        subscriber = ->(*args) {
+          event = args.last
+          queries += 1 unless event[:cached] || %w[SCHEMA TRANSACTION].include?(event[:name])
+        }
+        start = clock.call
+        ActiveSupport::Notifications.subscribed(subscriber, "sql.active_record") { work.call }
+        [(clock.call - start) * 1000, queries]
+      }
+      [50, 200].each do |size|
+        while seeded < size
+          email = "benchmark-#{@org.id}-#{seeded}@example.test"
+          user = User.create!(email_address: email, password: "synthetic-password")
+          @benchmark_users << user
+          member = Membership.create!(organization: @org, user: user)
+          sid = scim("POST", "/Users", expected: 201, body: { schemas: [USER], userName: email }).fetch("id")
+          Scim::RegisterMapping.identity(directory: @directory, scim_id: sid, membership: member)
+          seeded += 1
+        end
+        drain while Scim::OutboxEvent.pending.where(directory: @directory).exists?
+        assert_equal size, AccessGrant.where(directory: @directory, source_kind: "identity").count
+        samples = Hash.new { |h, k| h[k] = [] }
+        13.times do |i|
+          active = i.odd?
+          mutation = measure.call(-> { patch_user(id, active) })
+          decision = measure.call(-> { org_status(@org, 404) })
+          reconcile = measure.call(-> { assert_equal 1, drain })
+          restored = measure.call(-> { org_status(@org, active ? 200 : 404) })
+          org_status(@other_org, 200)
+          next if i < 3
+          { mutation: mutation, pre_reconcile_authorization: decision,
+            reconcile: reconcile, post_reconcile_authorization: restored }.each { |k, v| samples[k] << v }
+        end
+        samples.each do |work, rows|
+          ms, sql = rows.transpose
+          sorted = ms.sort
+          reports << { directory_users: size, workload: work, samples: rows.size,
+            warmups: 3, p50_ms: sorted[(rows.size * 0.5).ceil - 1].round(3),
+            p95_ms: sorted[(rows.size * 0.95).ceil - 1].round(3), sql_max: sql.max }
+        end
+        patch_user(id, true)
+        drain
+        org_status(@org, 200)
+      end
+      report = { ruby: RUBY_VERSION, rails: Rails.version, scimable: ENV.fetch("CRMABLE_EXPECTED_SCIMABLE_SHA"),
+        database: ActiveRecord::Base.connection_pool.with_connection(&:adapter_name), measurements: reports }
+      File.write(ENV.fetch("CRMABLE_BENCHMARK_OUTPUT"), JSON.pretty_generate(report) + "\n")
+      puts "CRMABLE_BENCHMARK #{JSON.generate(report)}"
     end
   end
 
